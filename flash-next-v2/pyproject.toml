@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flash-next-v2"
+version = "0.1.0"
+description = "Topology-agnostic tuning profiles, minimal compatibility hooks, and green-context prefill lane for latest vLLM"
+requires-python = ">=3.11"
+
+[project.entry-points."vllm.general_plugins"]
+flash_next = "flash_next.plugin:register"
+
+[tool.setuptools.packages.find]
+include = ["flash_next*"]
