@@ -16,6 +16,8 @@ RUN bash flash_next/native/build_green_helper.sh /opt/flash-next-v2/flash_next/n
 # Install flash-next-v2 without modifying upstream vLLM's pinned dependencies.
 RUN pip install --no-cache-dir --no-deps --no-build-isolation .
 
-# Offline container verification (no GPU required during docker build).
+# Offline container verification (no GPU required during docker build):
+# 1. Full unit + upstream AST contract suite against the container's live vLLM install.
+# 2. Live plugin discovery (vllm.general_plugins) + KVConnectorFactory + MultiConnector HMA check.
 RUN python3 -m unittest discover -s tests -v \
- && python3 -c "import flash_next.plugin, flash_next.profile, flash_next.prefill_lane.connector, flash_next.prefill_lane.worker_ext; print('FLASH_NEXT_V2_IMPORT_OK')"
+ && FLASH_PP_MTP_OWN_EMBED=1 FLASH_ANTHROPIC_EMBEDS=1 python3 -c "import os, vllm, flash_next.plugin; from vllm.plugins import load_general_plugins; from vllm.config.kv_transfer import KVTransferConfig; from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory; from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector; load_general_plugins(); c1 = KVTransferConfig(kv_connector='PrefillLaneConnector', kv_connector_module_path='flash_next.prefill_lane.connector', kv_role='kv_both'); assert KVConnectorFactory.supports_hma_config(c1); c2 = KVTransferConfig(kv_connector='MultiConnector', kv_role='kv_both', kv_connector_extra_config={'connectors': [{'kv_connector': 'HiSparseConnector', 'kv_role': 'kv_both'}, {'kv_connector': 'PrefillLaneConnector', 'kv_connector_module_path': 'flash_next.prefill_lane.connector', 'kv_role': 'kv_both'}]}); assert MultiConnector.all_children_support_hma(c2); assert os.path.isfile('/opt/flash-next-v2/flash_next/native/flash_green_ctx.so'); print('FLASH_NEXT_V2_CONTAINER_OK', vllm.__version__)"
