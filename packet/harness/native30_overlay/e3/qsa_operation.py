@@ -416,6 +416,11 @@ class NativeQsaDevice:
         self.native_qsa_policy, self.native_qsa_trace = native_qsa_settings(env)
         self.native_fused_phase_every = fused_phase_every(env)
         self.native_next_layer_prefetch = next_layer_prefetch(env)
+        self.native_prefetch_exclude_store_only = prefetch_exclude_store_only(env)
+        from .m16_levers import device_switches as _m16_switches
+        # M16 (a)/(b)/(c), default off; read once per worker.
+        (self.native_m16_layer_release, self.native_m16_residual_drop,
+         self.native_m16_draft_free) = _m16_switches(env)
         declared = os.environ if env is None else env
         self.native_qsa_boundary = declared.get('FLASH_S5_NATIVE_QSA_STOP_AFTER', '0') == '101200'
         # M3: per-chunk allocation receipts, on the worker bridge's existing receipt gate.
@@ -619,6 +624,18 @@ def next_layer_prefetch(env=None):
     return value == '1'
 
 
+PREFETCH_EXCLUDE_STORE_ONLY_ENV = 'FLASH_QSA_PREFETCH_EXCLUDE_STORE_ONLY'
+
+
+def prefetch_exclude_store_only(env=None):
+    """Default off. '1': a store-only source (D3 P8's draft layer) is left out of the prefetch layer bound."""
+    env = os.environ if env is None else env
+    value = env.get(PREFETCH_EXCLUDE_STORE_ONLY_ENV, '0')
+    if value not in ('0', '1'):
+        raise OperationError(PREFETCH_EXCLUDE_STORE_ONLY_ENV + ' must be 0 or 1')
+    return value == '1'
+
+
 def fused_phase_every(env=None):
     env = os.environ if env is None else env
     value = env.get('FLASH_S5_FUSED_PHASE_EVERY', '0')
@@ -761,6 +778,12 @@ class QsaPrefillOperation:
         self.phase_trace = (FusedPhaseSpans(self) if every and
                             (transaction.txn_seq - 1) % every == 0 else None)
         self.prefetch_enabled = getattr(device, 'native_next_layer_prefetch', False) is True
+        # Default off; named only through mark_store_only, so with the flag off the set stays empty.
+        self.prefetch_exclude_store_only = getattr(device, 'native_prefetch_exclude_store_only', False) is True
+        # M16 (a): end_layer returns the layer's activation owners to the allocator (default off).
+        self.layer_release = getattr(device, 'native_m16_layer_release', False) is True
+        self.m16_released = [0, 0]     # layers, owner tensors
+        self._store_only = frozenset()
         self._prefix_frame = self._prefix_pending = self._prefix_group = None
         self._prefix_copies = []
         self._prefix_rows = {}
@@ -868,7 +891,18 @@ class QsaPrefillOperation:
             raise OperationError('prefetch frame differs from the open transaction')
         self._prefix_frame = admission
 
+    def mark_store_only(self, layer_name):
+        """Name a registered source that only stores K/V (zero attention buckets): never a prefetch target or count."""
+        if not self.prefetch_exclude_store_only:
+            raise OperationError('store-only sources need ' + PREFETCH_EXCLUDE_STORE_ONLY_ENV + '=1')
+        self._layer(layer_name)
+        if self._forward_open or self._records or layer_name in self._prefix_rows:
+            raise OperationError('a store-only source is named before the forward opens')
+        self._store_only = self._store_only | {layer_name}
+
     def note_prefetch_layer(self, name, index, group=None):
+        if name in self._store_only:
+            return None
         row = self._prefix_rows.get(name)
         if row is None:
             if len(self._prefix_rows) >= MAX_PREFETCH_LAYERS:
@@ -895,7 +929,7 @@ class QsaPrefillOperation:
             self._check_identity(layer_name=name)
             if not self.prefetch_enabled or self.fused_refusal() is not None:
                 raise OperationError('route')
-            if self._prefix_pending is not None or len(self._layers) > MAX_PREFETCH_LAYERS:
+            if self._prefix_pending is not None or len(self._layers.keys() - self._store_only) > MAX_PREFETCH_LAYERS:
                 raise OperationError('capacity')
             old, run, frame = self._current_run(), self._layer(name), self._prefix_frame
             if (frame is None or frame.transaction != self.transaction
@@ -1095,7 +1129,7 @@ class QsaPrefillOperation:
         facts = self.device.facts(source)
         if facts.device != 'cpu' or not facts.pinned or facts.dtype != 'torch.bfloat16':
             raise OperationError('QSA operation source must be a pinned BF16 CPU pool')
-        if (len(facts.shape) != 4 or facts.shape[1:] != (1, 4048, 512)
+        if (len(facts.shape) != 4 or facts.shape[1:] != (1, PAGE_ROWS, 512)
                 or facts.shape[0] < 1 or facts.item_bytes != 2 or not facts.contiguous):
             raise OperationError('invalid QSA source geometry')
         previous = self._layers.get(layer_name)
@@ -1226,16 +1260,16 @@ class QsaPrefillOperation:
             raise OperationError('dense plan page count is out of bounds')
         if type(valid_tokens) is not int or valid_tokens < 1:
             raise OperationError('valid token count must be positive')
-        if (valid_tokens + 4048 - 1) // 4048 != num_pages:
+        if (valid_tokens + PAGE_ROWS - 1) // PAGE_ROWS != num_pages:
             raise OperationError('page plan disagrees with the valid token count')
         arena_facts = self.device.facts(arena)
         if (not arena_facts.device.startswith('cuda:')
                 or arena_facts.dtype != 'torch.bfloat16'
                 or len(arena_facts.shape) != 4
-                or arena_facts.shape != (MAX_BUCKET_PAGES, 1, 4048, 512)
+                or arena_facts.shape != (MAX_BUCKET_PAGES, 1, PAGE_ROWS, 512)
                 or arena_facts.item_bytes != 2
                 or arena_facts.device != self.device.device
-                or arena_facts.shape[2] != 4048
+                or arena_facts.shape[2] != PAGE_ROWS
                 or not arena_facts.contiguous):
             raise OperationError('invalid existing arena')
         table_facts = self.device.facts(block_table_row)
@@ -2352,6 +2386,20 @@ class QsaPrefillOperation:
         if active:
             raise OperationError('layer ended with an outstanding consumer')
         run.finished = True
+        if self.layer_release and not self._failed and self.qualification is None:
+            # M16 (a): every bucket of this layer is consumed and enqueued on the compute stream, the only
+            # stream that reads these activations; the caching allocator reuses a freed block only on that
+            # stream, after them.  Events, sources, arena, table and holds stay until release().  A failed
+            # operation or row-1 qualification keeps today's hold.
+            dropped = 0
+            if run.producer is not None:
+                dropped += len(run.producer.owners)
+                run.producer.owners = ()
+            for record in run.consumed:
+                dropped += len(record.owners)
+                record.owners = ()
+            self.m16_released[0] += 1
+            self.m16_released[1] += dropped
         return run
 
     def end_forward(self):

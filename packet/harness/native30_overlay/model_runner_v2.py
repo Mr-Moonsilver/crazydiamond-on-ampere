@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# [crazydiamond-on-ampere] MODIFIED vLLM FILE. Base: vLLM commit dc36fcce902a63eab06c1b93a5c4a5ee178a0c56,
-# [crazydiamond-on-ampere] upstream path vllm/v1/worker/gpu/model_runner.py. Changed by the Flash-Next engine overlay (build-6).
-# [crazydiamond-on-ampere] Apache-2.0 like the original; see NOTICE and PROVENANCE.md in the repository root.
 """
 NOTE: Coding style guide for this file:
 This model runner is shared by all models: text and multimodal, generative
@@ -48,6 +45,7 @@ import vllm.v1.flash_e3.lane_hooks as _flash_e3_hooks
 import vllm.v1.flash_e3.s5_startup as _flash_s5_startup
 
 import vllm.v1.flash_e3.graph_hooks as _flash_e3_graph
+import vllm.v1.flash_e3.pp_exact as _pp_exact
 import vllm.forward_context as _qsa_fc
 import vllm.v1.flash_e3.engine_offers as _flash_s5_engine
 
@@ -203,6 +201,46 @@ logger = init_logger(__name__)
 
 
 from vllm.v1.flash_e2.runner_lifecycle import execute_with_e2
+
+
+class _D3QSAReporter:
+    def __init__(self, runner):
+        import threading
+        self.rank = torch.distributed.get_rank()
+        layers = runner.compilation_config.static_forward_context.values()
+        self.stats = sorted((m._d3_qsa_layer, m._d3_qsa_stats) for m in layers
+                            if hasattr(m, "_d3_qsa_stats"))
+        if not self.stats or len({i for i, _ in self.stats}) != len(self.stats):
+            raise RuntimeError("D3 QSA missing or duplicate monitored layers")
+        self.stop = threading.Event()
+        # Exclude capture/dummy runs from the live epoch on every graph stream.
+        torch.accelerator.synchronize()
+        for _, counts in self.stats:
+            counts.zero_()
+        torch.accelerator.synchronize()
+        self.emit(0)
+        self.thread = threading.Thread(target=self.heartbeat, daemon=True, name="d3-qsa-receipt")
+        self.thread.start()
+
+    def emit(self, final):
+        import json
+        values = [counts.tolist() for _, counts in self.stats]
+        receipt = dict(rank=self.rank, layer_set=[i for i, _ in self.stats],
+                       layer_rounds=[v[0] for v in values], rounds=values[0][0],
+                       invalidated=sum(v[1] for v in values), stale_hits=sum(v[2] for v in values),
+                       final=final, monotonic_ns=time.monotonic_ns())
+        logger.info("FLASH_QSA_STALE %s", json.dumps(receipt, separators=(",", ":")))
+
+    def heartbeat(self):
+        with torch.cuda.device(self.stats[0][1].device):
+            while not self.stop.wait(50):
+                self.emit(0)
+
+    def close(self):
+        self.stop.set()
+        self.thread.join()
+        self.emit(1)
+
 
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -450,6 +488,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             format_gib(m.consumed_memory),
             time_after_load - time_before_load,
         )
+
+        if _pp_exact.ON:
+            from torch.distributed import get_rank
+            _pp_exact.startup(torch, self.device, get_rank())
 
         # Initialize the components that require the model.
         self.model_state = init_model_state(
@@ -1068,6 +1110,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     if self.speculator is not None:
                         with use_workspace_lane(self._draft_workspace_lane):
                             self.speculator.capture()
+                    if not profile_only and self.vllm_config.speculative_config is not None:
+                        from vllm.v1.flash_e3.split_bank import capture_draft_twin
+                        with use_workspace_lane(self._draft_workspace_lane):
+                            capture_draft_twin(self)
+                        from vllm.v1.flash_e3.split_bank import install_pp_draft_cadence
+                        install_pp_draft_cadence(self)
                     if self.adaptive_verification is not None:
                         with self.step_timing.collect() as timings:
                             for batch in self.adaptive_verification.batches_to_profile(
@@ -1093,6 +1141,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             elapsed_time,
             cuda_graph_size / (1 << 30),
         )
+        if not profile_only and capture_decoder and self.vllm_config.speculative_config is not None:
+            if getattr(self, "_d3_qsa_reporter", None) is not None:
+                raise RuntimeError("D3 witness requires one live capture epoch")
+            self._d3_qsa_reporter = _D3QSAReporter(self)
+            from vllm.v1.flash_e3 import spec_caps
+            if spec_caps.spec_shape(self.vllm_config) == ("mtp", 1):
+                from vllm.v1.flash_e3.model_hooks import local_text_model
+                target = local_text_model(self.model)
+                expected = {i for i in target._qsa_layer_ids if target.start_layer <= i < target.end_layer}
+                if self.is_last_pp_rank:
+                    expected.add(target.config.num_hidden_layers)
+                if expected and expected == {i for i, _ in self._d3_qsa_reporter.stats}:
+                    spec_caps.provide("rowcache-fence", layers=len(expected))
         return cuda_graph_size
 
     def _qsa_copy_host_pages(self, scheduler_output: SchedulerOutput) -> None:
@@ -1752,6 +1813,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self, "sampler", "shard_inputs", "no_sharder"
             )
 
+        if _pp_exact.ON:
+            from torch.distributed import get_rank
+            _pp_exact.capture(input_batch, logits, self.vocab_size, get_rank(), self.batch_sharder is not None)
+
         if grammar_output is not None:
             # Apply grammar bitmask to the logits in-place.
             assert self.structured_outputs_worker is not None
@@ -1954,7 +2019,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.lora_config, self.lora_state, req_ids, dummy_run
             )
 
-        skip_compiled = False
+        skip_compiled = hasattr(scheduler_output, '_flash_green_generation')
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
             # Encoder-decoder models such as Whisper should run eager/non-compiled
             # when encoder inputs are scheduled, because this step updates
@@ -2101,9 +2166,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                     for groups in attn_groups
                 ]
+            from vllm.v1.flash_e3 import fresh_disc
+            from functools import partial
+            prepare_disc = partial(fresh_disc.meta, self, scheduler_output, input_batch, batch_desc, self.model_state.prepare_attn)
             attn_metadata = _flash_s5_engine.run(
                 self, "input_attention", "attn_metadata",
-                self.model_state.prepare_attn,
+                prepare_disc,
                 input_batch,
                 batch_desc.cg_mode,
                 block_tables,
@@ -2267,7 +2335,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 else:
                     # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                    if hasattr(scheduler_output, '_flash_green_generation'):
+                        model_output = _flash_e3_graph.green_target(self, scheduler_output, input_batch, model_inputs)
+                    else:
+                        model_output = self.model(**model_inputs)
 
         _flash_s5_engine.run(
             self, "kv_connector", "finish_forward",
@@ -2340,8 +2411,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
-        return _flash_e3_hooks.execute_with_e3(
-            self,
+        return _flash_e3_graph.w2_execute(
+            self, _flash_e3_hooks.execute_with_e3,
             self._flash_e3_stock_execute_model,
             scheduler_output,
             intermediate_tensors,
@@ -2381,7 +2452,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # sampled tokens broadcast from the last rank and update local state.
             assert self.pp_handler is not None
             all_decode_next = _flash_s5_engine.run(
-                self, "pp", "pp_receive", self.pp_handler.receive, input_batch
+                self, "pp", "pp_receive", _flash_e3_graph.w2_host, self, "pp_receive", self.pp_handler.receive, input_batch
             )
             # Optimistically update num_computed_tokens for entire batch here.
             # Will be adjusted for rejections if necessary in update_requests.
@@ -2524,7 +2595,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             with use_workspace_lane(self._draft_workspace_lane):
                 draft_tokens = _flash_s5_engine.run(
                     self, "speculator", "propose",
-                    lambda: self.speculator.propose(
+                    lambda: _flash_e3_graph.w2_host(self, "propose", self.speculator.propose,
                     input_batch,
                     attn_metadata,
                     slot_mappings_by_layer,
@@ -2564,7 +2635,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.pp_handler is not None:
                 _flash_s5_engine.run(
                     self, "pp", "pp_broadcast_drafts",
-                    self.pp_handler.broadcast_drafts,
+                    _flash_e3_graph.w2_host, self, "pp_send", self.pp_handler.broadcast_drafts,
                     self.req_states.draft_tokens, input_batch,
                 )
 
@@ -2646,6 +2717,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
         torch.accelerator.synchronize()
+        if getattr(self, "_d3_qsa_reporter", None) is not None:
+            self._d3_qsa_reporter.close()
+            self._d3_qsa_reporter = None
         _flash_e3_graph.shutdown_banks(self)
         _e2 = getattr(self, "_flash_e2_lifecycle", None)
         if _e2 is not None:

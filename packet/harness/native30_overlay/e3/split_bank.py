@@ -21,6 +21,7 @@ import time
 from contextlib import contextmanager, nullcontext
 
 from .e3_types import E3ContractError
+import os
 from .graph_router import ExecutionContext, ExecutionDescriptor
 
 
@@ -404,6 +405,8 @@ class RouteController:
     def consumer_streams(self):
         """Every stream that consumes decode work and must be drained."""
         streams = [self.runner.main_stream]
+        if getattr(self.bank, 'draft_streams', None) is not None:
+            streams.extend(self.bank.draft_streams.consumer_streams())
         if self.bank.capture_streams is not None:
             streams.extend(self.bank.capture_streams.consumer_streams())
         for name in ('output_copy_stream',):
@@ -459,6 +462,9 @@ class RouteController:
                 if handler is not None:
                     handler.main_stream = self.full_pp_stream
                 self.runner._flash_s5_decode_stream = None
+            if getattr(self.bank, 'draft_managers', None) is not None:
+                full, split = self.bank.draft_managers
+                self.runner.speculator.prefill_cudagraph_manager = split if target == 'split' else full
             source = self.route
             self.route = target
             self.route_generation += 1
@@ -523,6 +529,131 @@ def install(runner, split, *, torch_module=None, set_graph_pool_id=None, clock=t
     return bank, backend, controller
 
 
+def capture_draft_twin(runner):
+    from . import spec_caps
+    from .capture_streams import for_drafter
+    if spec_caps.spec_shape(runner.vllm_config) != ('mtp', 1):
+        return
+    bank = runner._flash_s5_split_bank
+    if not bank.captured or runner.max_num_reqs != 8:
+        raise SplitBankError('MTP twin requires the eight-owner target split bank')
+    spec = runner.speculator
+    if not runner.is_last_pp_rank:
+        if spec is not None:
+            raise SplitBankError('draft model unexpectedly present on first stage')
+        spec_caps.provide('drafter-split-twin', role='receiver', local_models=0)
+        return
+    if spec is None or spec.num_speculative_steps != 1:
+        raise SplitBankError('last stage has no position-zero drafter')
+    stock = spec.prefill_cudagraph_manager
+    if stock.decode_query_len != 2 or stock.use_breakable_cg:
+        raise SplitBankError('unexpected position-zero graph configuration')
+    bank.torch.accelerator.synchronize()
+    free_before = int(bank.torch.accelerator.get_memory_info()[0])
+    twin = type(stock)(spec.vllm_config, spec.device, stock.cudagraph_mode, 2)
+    twin.pool = bank.torch.cuda.graph_pool_handle()
+    if twin.pool in (stock.pool, bank.pool):
+        raise SplitBankError('draft split pool aliases an existing pool')
+    descs = list(stock._capture_descs[bank.full_mode])
+    if not descs or any(stock.graphs.get(d) is None for d in descs):
+        raise SplitBankError('ordinary draft graph missing')
+    twin._capture_descs = {bank.full_mode: descs}
+    twin._flash_s5_capture_context = bank._context_factory
+    twin._flash_s5_capture_owner = bank.split
+    streams = for_drafter(spec, bank.split)
+    bank.draft_streams = streams
+    bank.draft_managers = (stock, twin)
+    from vllm.distributed.device_communicators import pynccl_allocator
+    previous_pool = pynccl_allocator._graph_pool_id
+    try:
+        spec.prefill_cudagraph_manager = twin
+        with streams.capture():
+            spec.capture()
+    finally:
+        spec.prefill_cudagraph_manager = stock
+        pynccl_allocator.set_graph_pool_id(previous_pool)
+        if streams.retained:
+            for graph in twin.graphs.values():
+                streams.attach_graph(graph)
+    bank.torch.accelerator.synchronize()
+    free_after = int(bank.torch.accelerator.get_memory_info()[0])
+    if set(descs) != set(twin.graphs):
+        raise SplitBankError('draft twin graph set incomplete')
+    for n in range(1, 9):
+        # propose dispatches with the target's padded token count.
+        rows = bank.stock.dispatch(n, 2*n, 2, 0, max_query_len=2).num_tokens
+        d = twin.dispatch(n, rows, 2, 0)
+        if d not in twin.graphs or d not in stock.graphs or d.uniform_token_count != 2:
+            raise SplitBankError('missing draft twin for an actual owner count')
+    from .graph_hooks import w2_host
+    dispatch = twin.dispatch
+    def split_dispatch(num_reqs, num_tokens, uniform_token_count, num_active_loras, *args, **kwargs):
+        desc = dispatch(num_reqs, num_tokens, uniform_token_count, num_active_loras, *args, **kwargs)
+        shape = getattr(runner, '_green_draft_shape', None)
+        if shape is not None:
+            one = os.environ.get('FLASH_D3_W2R_RELEASED') == '1' and shape[0] == shape[1]
+            if (num_reqs, num_tokens, num_active_loras) != (*shape, 0) or not (
+                    uniform_token_count is None or (one and uniform_token_count == 1)):
+                raise SplitBankError('retained eager draft shape differs')
+            runner._green_draft_shape = None
+            return type(desc)(cg_mode=type(desc.cg_mode).NONE, num_reqs=shape[0], num_tokens=shape[1])
+        if desc not in twin.graphs or desc.uniform_token_count != 2:
+            raise SplitBankError('unsupported draft descriptor on retained green stream')
+        return desc
+    twin.dispatch = split_dispatch
+    for manager in (stock, twin):
+        original = manager.run_fullgraph
+        def replay(desc, fn=original, selected=manager):
+            route = runner._flash_s5_route.route
+            if selected is not (twin if route == 'split' else stock):
+                raise SplitBankError('position-zero graph does not own the active route')
+            return w2_host(runner, 'draft_replay', fn, desc)
+        manager.run_fullgraph = replay
+    spec_caps.provide('drafter-split-twin', role='proposer', owners=8, graphs=len(descs),
+                      capture_free_delta_bytes=free_before-free_after)
+
+def install_pp_draft_cadence(runner):
+    from . import spec_caps
+    if spec_caps.spec_shape(runner.vllm_config) != ('mtp', 1):
+        return
+    pp = runner.pp_handler
+    if (pp is None or pp.num_speculative_steps != 1 or pp.max_sample_len != 2
+            or pp.is_last_rank != runner.is_last_pp_rank
+            or tuple(runner.req_states.draft_tokens.shape)[1:] != (1,)
+            or not callable(pp.broadcast_drafts) or not callable(pp.receive)):
+        raise SplitBankError('MTP-1 PP draft transport shape differs')
+    if len(pp.queue) != (0 if pp.is_last_rank else 2):
+        raise SplitBankError('unexpected PP draft queue depth after capture')
+    if not pp.is_last_rank:
+        # Warmup's cleanup execute rotates once, frees its UIDs and does not sample.
+        # Leave the older receive in place for stock's generation-filtered consume.
+        pending, newest = pp.queue
+        if newest is not None:
+            raise SplitBankError('PP warmup cleanup slot is occupied')
+        if pending is not None:
+            rows = pending.idx_mapping_np
+            gen = pending.gen_at_receive_np
+            if (runner.req_states.req_id_to_index or rows.ndim != 1 or not rows.size
+                    or gen.shape != rows.shape or rows.min() < 0 or rows.max() >= len(pp.req_idx_gen_np)
+                    or pending.draft_tokens is None or tuple(pending.draft_tokens.shape) != (rows.size, 1)
+                    or not (pp.req_idx_gen_np[rows] != gen).all()):
+                raise SplitBankError('PP warmup receive is live or malformed after capture')
+    if not pp.is_last_rank:
+        consume = runner.update_pp_decode_requests
+
+        def consume_slot():
+            if len(pp.queue) != 2:
+                raise SplitBankError('PP2 draft cadence lost a slot')
+            slot = pp.queue[0]
+            if slot is not None and (slot.draft_tokens is None or
+                    tuple(slot.draft_tokens.shape) != (len(slot.idx_mapping_np), 1)):
+                raise SplitBankError('PP sampled slot lacks its matching draft rows')
+            consume()  # pinned receive FIFO handles generation masking and the empty tick
+
+        runner.update_pp_decode_requests = consume_slot
+    spec_caps.provide('pp-draft-cadence', pp=2, draft_width=1,
+                      role='sender' if pp.is_last_rank else 'receiver')
+
 def shutdown(runner):
     """Destroy graphs and logically close; exposed native contexts live to exit."""
     controller = getattr(runner, '_flash_s5_route', None)
@@ -531,6 +662,16 @@ def shutdown(runner):
     bank = getattr(runner, '_flash_s5_split_bank', None)
     if bank is not None:
         if controller is not None: controller.drain()
+        if getattr(bank, 'draft_managers', None) is not None:
+            _, twin = bank.draft_managers
+            bank.draft_streams.drain()
+            for graph in twin.graphs.values():
+                graph.reset()
+                bank.draft_streams.retire_graph(graph)
+            twin.graphs.clear()
+            bank.draft_streams.close_after_graphs()
+            bank.draft_managers = None
+            bank.draft_streams = None
         for handle in list(bank.handles.values()):
             bank.destroy(handle)
         # Also reset graphs retained by a manager whose capture failed before

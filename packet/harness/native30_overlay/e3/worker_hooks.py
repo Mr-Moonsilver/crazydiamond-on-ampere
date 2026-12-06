@@ -240,6 +240,8 @@ def after_runner_init(worker, env=None):
     bank is installed later by ``install_decode_probe`` once the stock manager
     exists.
     """
+    from .m16_levers import startup as _m16_startup
+    _m16_startup(env)     # M16: validate and log the switches; (d) before load_model and the profile run
     if not _split_enabled(env):
         return None
     runner = getattr(worker, 'model_runner', None)

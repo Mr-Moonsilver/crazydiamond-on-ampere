@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# [crazydiamond-on-ampere] MODIFIED vLLM FILE. Base: vLLM commit dc36fcce902a63eab06c1b93a5c4a5ee178a0c56,
-# [crazydiamond-on-ampere] upstream path vllm/v1/core/sched/scheduler.py. Changed by the Flash-Next engine overlay (build-6).
-# [crazydiamond-on-ampere] Apache-2.0 like the original; see NOTICE and PROVENANCE.md in the repository root.
 import collections
 import itertools
 import os
@@ -344,6 +341,13 @@ class Scheduler(SchedulerInterface):
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
+        if os.environ.get("FLASH_D3_P11W") == "1":
+            from vllm.v1.flash_e3.p11w import install as install_p11w
+            install_p11w(self)
+        if getattr(self.vllm_config, 'speculative_config', None) is not None and os.environ.get('FLASH_D3_W2R_RELEASED') == '1':
+            from vllm.v1.flash_e3.w2r_metrics import AdmissionTimes
+            prefix = getattr(self.kv_cache_manager.block_pool, '_p11w', None)
+            self._w2r = AdmissionTimes(close_hold=prefix.compressed.close if prefix is not None else None)
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -1094,6 +1098,8 @@ class Scheduler(SchedulerInterface):
                     # the waiting request intact until that source is committed
                     # or released; touching it during allocate_slots would
                     # raise after the scheduler has begun this admission.
+                    if getattr(self, '_w2r', None) is not None:
+                        self._w2r.classify(request, self._flash_s5_driver.auto_arm, hit=num_new_local_computed_tokens)
                     if _flash_s5_hooks.defer_stock_prefix_hit(self, new_computed_blocks, request=request):
                         request_queue.pop_request()
                         step_skipped_waiting.prepend_request(request)
@@ -1663,6 +1669,8 @@ class Scheduler(SchedulerInterface):
             scheduler_output.flash_e2_frame = _e2_journal.frame(
                 scheduler_output, self.kv_cache_manager.get_block_ids)
         _flash_s5_hooks.after_schedule(self, scheduler_output)
+        if getattr(self, '_w2r', None) is not None:
+            self._w2r.tick(self)
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -2696,6 +2704,9 @@ class Scheduler(SchedulerInterface):
         return self.kv_cache_manager.usage
 
     def add_request(self, request: Request) -> None:
+        if request.request_id.startswith('chatcmpl-ppweights-image-'):
+            from vllm.v1.flash_e3.pp_value_capture import image_receipt
+            image_receipt(request)
         existing = self.requests.get(request.request_id)
         if existing is not None:
             update = StreamingUpdate.from_request(request)
@@ -2712,8 +2723,14 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
+            witness = getattr(self, '_w2r', None)
+            if witness is not None:
+                witness.arrive(request)
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            if witness is not None:
+                witness.classify(request, getattr(getattr(self, '_flash_s5_driver', None), 'auto_arm', None))
+                witness.tick(self)
             if self.spec_decode_metrics_level != "none":
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
                     self.num_spec_tokens
@@ -2784,6 +2801,8 @@ class Scheduler(SchedulerInterface):
             request.status = finished_status
             self._free_request(request, delay_free_blocks=delay_free_blocks)
 
+        if getattr(self, '_w2r', None) is not None:
+            self._w2r.tick(self)
         return valid_requests
 
     def _free_request(

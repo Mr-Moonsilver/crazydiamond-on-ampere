@@ -100,6 +100,24 @@ class CaptureStreams:
         finally:
             for obj, attr, old in reversed(installed): setattr(obj, attr, old)
 
+    @contextmanager
+    def eager(self):
+        """Borrow the already-retained green side streams for this host launch only."""
+        if self.state != 'captured' or not self.retained or not self.graphs:
+            raise CaptureStreamError('retained eager side streams unavailable')
+        for (owner, attr, _), old in zip(self.owners, self.originals):
+            if getattr(owner, attr) is not old:
+                raise CaptureStreamError('retained eager side stream already owned')
+        installed = []
+        try:
+            for (owner, attr, _), old, green in zip(self.owners, self.originals, self.replacements):
+                setattr(owner, attr, green)
+                installed.append((owner, attr, old))
+            yield
+        finally:
+            for owner, attr, old in reversed(installed):
+                setattr(owner, attr, old)
+
     def consumer_streams(self):
         return tuple(self.streams) + tuple(self.originals)
 
@@ -138,6 +156,25 @@ class CaptureStreams:
                 'allocator_lifetime': self.split.lifetime_record(),
                 'original_owners_restored': all(getattr(o, a) is v for (o,a,_),v in zip(self.owners,self.originals))}
 
+
+def for_drafter(spec, split):
+    shared_type, ple_type = pinned_types()
+    models = tuple(spec.model.modules())
+    layers = [m for m in models if type(m).__name__ == 'Qwen4ExpMultiTokenPredictor'
+              and type(m).__module__ == 'vllm.models.qwen4_exp.nvidia.mtp']
+    shared = [m for m in models if type(m) is shared_type]
+    if (len(layers) != 1 or layers[0].num_mtp_layers != 1 or len(shared) != 1
+            or any(type(m) is ple_type for m in models)):
+        raise CaptureStreamError('position-zero draft stream owner census differs')
+    owners = [(shared[0], '_stream', 'shared')]
+    if getattr(spec.model, '_flash_d3_p7', False):
+        # P7 binds this hosted model for single-stream execution before capture.
+        if not hasattr(shared[0], '_stream') or shared[0]._stream is not None:
+            raise CaptureStreamError('hosted P7 drafter must have its side stream disabled')
+        owners = []
+    streams = CaptureStreams(split, owners)
+    streams.prepare()
+    return streams
 
 def for_runner(runner, split):
     shared_type, ple_type = pinned_types()

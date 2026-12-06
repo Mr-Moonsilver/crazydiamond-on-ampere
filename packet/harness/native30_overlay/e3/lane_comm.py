@@ -23,6 +23,7 @@ Nothing here is imported at module load from torch/vLLM; the constructors take
 the communicator class and torch module so CPU tests inject fakes.
 """
 from contextlib import contextmanager
+import contextvars
 import hashlib
 from dataclasses import dataclass
 
@@ -34,6 +35,18 @@ HEADER_LEN = 8
 PP_SLOTS = 2
 WARMUP_ELEMENTS = 16
 _MISSING = object()
+# D3 P8 (phaseb seam_p8_lane_comm.py): set only inside draft_gather()
+_DRAFT_GATHER = contextvars.ContextVar('flash_d3_draft_gather', default=False)
+
+
+@contextmanager
+def draft_gather():
+    """The one scope where the lane routes all_gather: the draft store's drafter fc_* projections."""
+    token = _DRAFT_GATHER.set(True)
+    try:
+        yield
+    finally:
+        _DRAFT_GATHER.reset(token)
 
 
 class LaneCommError(E3ContractError):
@@ -141,7 +154,23 @@ class PrefillTpCommunicator:
         raise LaneCommError(f'prefill lane does not route {name}; add an explicit lane path')
 
     def all_gather(self, input_, dim=-1):
-        self._refuse('all_gather')
+        # D3 P8 (phaseb seam_p8_lane_comm.py): only the lane's draft store all-gathers (the drafter's fc_embedding /
+        # fc_hidden, ColumnParallelLinear gather_output=True), inside draft_gather(); every other caller is refused
+        # as before. The stock CUDA communicator's PyNccl path (img cuda_communicator.py all_gather), lane stream.
+        if not _DRAFT_GATHER.get():
+            self._refuse('all_gather')
+        if self.ledger is not None:
+            self.ledger.note('all_gather', self.pynccl_comm, input_)
+        torch = self.torch
+        if dim < 0:
+            dim += input_.dim()
+        size = tuple(input_.size())
+        out = torch.empty((size[0] * self.world_size,) + size[1:], dtype=input_.dtype, device=input_.device)
+        stream = torch.cuda.current_stream(self.device)
+        self.pynccl_comm.all_gather(out, input_.contiguous(), stream=stream)
+        self.collectives += 1
+        out = out.reshape((self.world_size,) + size).movedim(0, dim)
+        return out.reshape(size[:dim] + (self.world_size * size[dim],) + size[dim + 1:])
 
     def reduce_scatter(self, input_, dim=-1):
         self._refuse('reduce_scatter')

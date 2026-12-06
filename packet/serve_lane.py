@@ -136,6 +136,10 @@ def compact(status):
         out['progress_' + k] = v if type(v) in (int, float, bool, str) or v is None else type(v).__name__
     last = adm.get('last_refusal')
     out['native_last_refusal_reason'] = (last or {}).get('reason') if type(last) is dict else None
+    # D3 (seam_serve.py): stock turns declined at the spec gate (native_auto_arm.py:1603-1606, counted at :960-979)
+    turns = (((status.get('append_yield') or {}).get('declines') or {}).get('turns') or {})
+    v = turns.get('gate-config') if type(turns) is dict else None
+    out['decline_gate_config_turns'] = v if type(v) is int else None
     return out
 
 

@@ -21,17 +21,23 @@ IDs are never logged.
 """
 from dataclasses import dataclass, field
 from enum import Enum
+import os
 
 # One active bulk-prefill transaction globally in the first fixed-split
 # increment. Adaptive/multi-prefill switching is later work.
 MAX_ACTIVE_PREFILL = 1
 
 # Main QSA KV row: 1 local head x (K+V) x 256 x 2 bytes = 1024 B.
-PAGE_TOKENS = 4048
-PAGE_BYTES = PAGE_TOKENS * 1024              # 4_145_152
-ARENA_PAGES = 24                             # existing E2 arena, reused
-ARENA_BYTES = ARENA_PAGES * PAGE_BYTES       # 99_483_648
-BUCKETS_AT_200K = (24, 24, 2)                # baseline bucket order, 50 pages
+# The released D3 role is a separate process. Its pinned hybrid planner
+# selects 19 prefix units; the target-only role uses 23. The worker verifies
+# the selected layout against its actual KV groups before opening a source.
+PAGE_TOKENS = 3344 if os.environ.get("FLASH_D3_W2R_RELEASED") == "1" else 4048
+PAGE_BYTES = PAGE_TOKENS * 1024
+ARENA_PAGES = (96 * 1024**2) // PAGE_BYTES   # existing 96 MiB staging budget
+ARENA_BYTES = ARENA_PAGES * PAGE_BYTES
+_pages_at_200k = (200_000 + PAGE_TOKENS - 1) // PAGE_TOKENS
+BUCKETS_AT_200K = tuple(min(ARENA_PAGES, _pages_at_200k - start)
+                       for start in range(0, _pages_at_200k, ARENA_PAGES))
 HISTORIES_PER_RANK = 6                       # six independent QSA histories
 
 

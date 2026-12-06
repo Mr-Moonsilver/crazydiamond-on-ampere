@@ -1,0 +1,21 @@
+--- a/core/scheduler.py
++++ b/core/scheduler.py
+@@ -808,6 +812,10 @@
+                 req_index += 1
+                 continue
+ 
++            # The PP draft handoff can lose the prefix needed for a grammar bonus row.
++            if request.use_structured_output and request.spec_token_ids:
++                request.spec_token_ids = []
++
+             num_new_tokens = (
+                 request.num_tokens_with_spec
+                 + request.num_output_placeholders
+@@ -1233,6 +1241,7 @@
+                     # Not for diffusion where draft tokens can't be padded.
+                     if (
+                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
++                        and not request.use_structured_output
+                         and self.num_sampled_tokens_per_step > 0
+                         and num_new_tokens == 1
+                         and not prefill_scheduled

@@ -9,6 +9,7 @@ import weakref
 from itertools import islice
 
 from .e3_types import E3ContractError, _text
+from . import spec_caps as _spec_caps     # D3 P5 (phaseb seam_p5_autoarm.py)
 from .scheduler_hooks import bounded_limit, native_chunk_cap, residue_hit, staged_chunk_plan, _ProjectedPrefillRequest
 
 ENV = 'FLASH_S5_AUTO_ARM'
@@ -82,6 +83,28 @@ def yield_settle_enabled(env):
     return value == '1'
 
 
+# B1 (25 Nov 2026, DESIGN-append-yield-b1g-20261125 stage 1; lead's census ruling 25 Nov 00:1x CET).
+# FLASH_S5_YIELD_FAST_HANDBACK=1 (default 0: today's path, every new branch below is guarded by fast_handback / b1_fast).
+# A yielded append's one-row handback kept split (lane-o3-fix (b)) continues in the policy tick that sees it: no tail wait
+# for the row's first decode, no PAUSED_ALL drain, no four-rank census. The window's next append, or the bulk's re-entry,
+# is armed at once beside the pending row; stock schedules that row on split (engine_driver.o3_handback_permits accepts it
+# beside another request's chunk or row). Released MTP-1 first waits, unpaused, for the padded handback's eager step to
+# land: no native piece may open on a rank beside an eager stock forward (its QSA layers carry the piece's operation).
+# The census is skipped only when the route generation of the last full proof is unchanged, the running cohort is inside
+# the proven ledger (finishes may leave) plus this join, and the decode counts cover it. Every B1_CENSUS_EVERY-th arm, any
+# generation change and every refusal run today's tail and census. A pending row unscheduled past O3_TAIL_TICKS returns
+# FULL between chunks ('b1-tail-bound').
+B1_ENV = 'FLASH_S5_YIELD_FAST_HANDBACK'
+B1_CENSUS_EVERY = 8           # one full census per PER_BULK quota (lead): at most 7 arms on a skipped census
+
+
+def fast_handback_enabled(env):
+    value = env.get(B1_ENV, '0')
+    if value not in ('0', '1'):
+        raise E3ContractError('invalid boolean setting: ' + B1_ENV)
+    return value == '1'
+
+
 def enabled(env):
     value = env.get(ENV, '0')
     if value not in ('0', '1'):
@@ -113,6 +136,13 @@ def install(engine, driver, env):
         if control_inwait != '1' or not policy.o3:
             raise E3ContractError('FLASH_S5_CONTROL_O3_INWAIT needs CONTROL_INWAIT=1 and O3=1')
         policy.control_inwait.enable_o3()
+    if fast_handback_enabled(env):
+        c = driver.controller
+        if (not policy.o3 or policy.yield_settle or control_o3 != '0'
+                or getattr(c, 'yield_window', False) is not True or getattr(c, 'yield_window_fix', False) is not True):
+            raise E3ContractError(B1_ENV + '=1 needs O3=1, YIELD_WINDOW=1, YIELD_WINDOW_FIX=1, YIELD_REENTRY_SETTLE=0 '
+                                  'and CONTROL_O3_INWAIT=0')
+        policy.b1_install()
     driver.auto_arm = policy
     return policy
 
@@ -129,9 +159,12 @@ def worker_capability(native):
     bank = router.banks.get('decode-split')
     maximum = min(MAX_COHORT, runner.max_num_reqs)
     supported = []
+    # D3 P5: a decode row is 1 + k tokens under spec (runner.decode_query_len); 1 without spec
+    q = getattr(runner, 'decode_query_len', 1)
+    q = q if type(q) is int and q >= 1 else 1
     if bank is not None and bank.ready:
         for count in range(1, maximum + 1):
-            desc = ExecutionDescriptor.from_vllm(manager.dispatch(count, count, 1, 0, max_query_len=1))
+            desc = ExecutionDescriptor.from_vllm(manager.dispatch(count, count * q, q, 0, max_query_len=q))
             if (desc.cg_mode == 'full' and bank.graph_for(desc,
                     storage_epoch=router.handle.storage_epoch,
                     worker_rank=router.handle.worker_rank) is not None):
@@ -384,6 +417,8 @@ class AutoArmPolicy:
     o3 = False
     yield_settle = False          # yield-reentry (2): FLASH_S5_YIELD_REENTRY_SETTLE
     control_inwait = None
+    fast_handback = False         # B1: FLASH_S5_YIELD_FAST_HANDBACK
+    b1_pending = None             # B1: the one kept row armed past (dict), else None
 
     def __init__(self, engine, driver):
         self.engine, self.driver = engine, driver
@@ -476,6 +511,10 @@ class AutoArmPolicy:
                     max_cohort=MAX_COHORT)
         if self.control_inwait is not None:
             result['control_inwait'] = self.control_inwait.snapshot()
+        if _spec_caps.spec_on(self.scheduler.vllm_config):
+            # D3 P5: under spec the snapshot names the caps the gate reads (s5-auto-arm/2)
+            result['schema'] = 's5-auto-arm/2'
+            result['config_gate'] = _spec_caps.snapshot(self.scheduler.vllm_config)
         return result
 
     def manual_control(self, command, submit):
@@ -517,6 +556,7 @@ class AutoArmPolicy:
                     shortest_bulk=dict(self.bulk_pick, on=getattr(self.controller, 'shortest_bulk', False) is True),
                     k2=dict(self.k2_counts, selected=int(getattr(self.controller, 'k2_settle', False) is True)),
                     yield_reentry=self.yrs_record(),       # yield-reentry (1)/(2), counts only
+                    **({'b1': self.b1_record()} if self.fast_handback else {}),
                     **self.decline_totals)
 
     # -- lane-o3 ------------------------------------------------------------
@@ -556,7 +596,7 @@ class AutoArmPolicy:
         n, total, worst = self.o3_counts['gap'].get(start[1], (0, 0.0, 0.0))
         self.o3_counts['gap'][start[1]] = [n + 1, round(total + ms, 3), round(max(worst, ms), 3)]
 
-    def _o3_keeps_split(self, uid, remaining):
+    def _o3_keeps_split(self, uid, remaining, *, before_commit=False):
         try:
             d, s = self.driver, self.scheduler
             request = self._request()
@@ -567,7 +607,8 @@ class AutoArmPolicy:
                 # lane-o3-fix: a yielded append's terminal handback is a yield, not 'not-the-selection'. (b): the append's own
                 # one-row handback (its FULL window today) may stay split under the same rules as a run's end; the bulk then
                 # resumes on this split route after a census.
-                if (y.get('phase') != 'handback' or getattr(y.get('append'), 'request_id', None) != uid
+                expected_phase = 'append' if before_commit else 'handback'
+                if (y.get('phase') != expected_phase or getattr(y.get('append'), 'request_id', None) != uid
                         or self.phase != 'native' or request is None):
                     return 'yield'
             elif self.phase != 'native' or request is None or request.request_id != uid:
@@ -586,10 +627,12 @@ class AutoArmPolicy:
                 return 'slots'
             if not self._o3_covers(rows):
                 return 'counts'
-            self.o3_counts['yield_split' if y is not None else 'kept'] += 1
+            if not before_commit:
+                self.o3_counts['yield_split' if y is not None else 'kept'] += 1
             return None
         except Exception:
-            self.decline_totals['read_errors'] += 1
+            if not before_commit:
+                self.decline_totals['read_errors'] += 1
             return 'read-error'
 
     def _o3_enter_tail(self, request):
@@ -637,12 +680,19 @@ class AutoArmPolicy:
         self.o3_joined = joined
         if self._select(o3=True):
             return True
+        if (getattr(d, '_w2_released', False) and not self.manual_owned and self.scheduler.running
+                and not self.controller._queue(self.scheduler) and self.o3_split_generation == d.route_generation):
+            return False  # same native-owned generation, no handback or control RPC pending
         # No head to arm on split (or its plan refused): today's FULL return, after the in-flight handback step lands.
+        return self._drain_kept_split('o3-no-next-head')
+
+    def _drain_kept_split(self, reason):
+        d = self.driver
         self._o3_count('full', 'no-next-head')
         self.old_pause = self.scheduler.pause_state
         self._pause(type(self.old_pause).PAUSED_ALL)
         self.deadline = d.clock() + d._control_timeout_s
-        self._o3_return_reason = 'o3-no-next-head'
+        self._o3_return_reason = reason
         self.phase = 'rollback_drain'
         return False
 
@@ -667,6 +717,8 @@ class AutoArmPolicy:
                 self.o3_counts['tail_bound'] += 1
                 self._o3_yield_full('tail-bound', route=False)
             self._decline('tail')
+            return False
+        if self._w2r_wait_for_yield_sample():
             return False
         d.o3_handback_clear('scheduled' if live else 'left')
         bulk = self._request()
@@ -757,6 +809,11 @@ class AutoArmPolicy:
                     or sorted(live.get('live_request_uids', ())) != list(self.cohort)
                     or row.get('decode_eligible') != len(self.cohort)):
                 return False
+        if getattr(d, '_w2_released', False):
+            # Census rows omit inventory. The last FULL identity proved the caps
+            # on these workers; the census above proves this epoch/owner cohort.
+            if _spec_caps.verdict() is None or _spec_caps.missing(bool(self.cohort)):
+                return False
         return True
 
     def _o3_arm(self):
@@ -771,6 +828,8 @@ class AutoArmPolicy:
             d._arm_admission(PHASE)
         finally:
             self._internal = False
+        if self.fast_handback:
+            self._b1_proved()                        # B1: today's census proved this cohort on this generation
         if self.control_inwait is not None and self.control_inwait.o3_active:
             self.control_inwait.close(True)
         self.phase = 'native'
@@ -894,6 +953,10 @@ class AutoArmPolicy:
         Stock admits the requests behind it. A count or a read must never stop the engine: any error lets stock take it."""
         try:
             if request is None:
+                return False
+            if _spec_caps.spec_on(self.scheduler.vllm_config) and (not getattr(self.driver, '_w2_released', False) or _spec_caps.refuses(self.scheduler, probe=True)):
+                # D3 P5 (seam_p5_autoarm.py): the spec caps refuse the lane now (gate-config); a hold only delays stock
+                self._why(request, 'gate-config')
                 return False
             limit = self._hold_limit()
             if not limit:
@@ -1119,6 +1182,8 @@ class AutoArmPolicy:
                 or request.lora_request is not None or request.pooling_params is not None
                 or getattr(request, 'structured_output_request', None) is not None):
             return 'plan-state'
+        if getattr(self.driver, '_w2_released', False) and getattr(request, 'has_encoder_inputs', False):
+            return 'draft-mm'
         if c._request_refuses(s, request):
             return 'plan-controller'
         if request.ec_transfer_params:
@@ -1165,6 +1230,8 @@ class AutoArmPolicy:
             if lookup_stats is not None:
                 lookup_stats['extra_lookup_calls'] += 1
                 lookup_stats['extra_lookup_ns'] += time.monotonic_ns() - started
+        if getattr(s, '_w2r', None) is not None:
+            s._w2r.classify(request, self, hit=start)
         end = self._native_end(request)
         # Shared-prefix junction/streaming/recompute special cases stay stock.
         if shared and not residue:
@@ -1318,6 +1385,10 @@ class AutoArmPolicy:
         if (d._split_ready and not d.active and d._return_pending is None and request is not None and append is not None
                 and d.o3_handback_uid() == append.request_id):
             # lane-o3-fix (b): the append's handback was kept split; wait for its first decode, then re-enter the bulk here
+            if self.fast_handback:
+                done = self._b1_try(request, append)
+                if done is not None:
+                    return done
             self.o3_yield = True
             self._o3_enter_tail(append)
             return False
@@ -1337,11 +1408,407 @@ class AutoArmPolicy:
                 return False
         elif self.yield_settle and self._yrs_settle_waits():       # yield-reentry (2): off, never entered
             return False
+        if self._w2r_wait_for_yield_sample():
+            return False
         self._yrs_ticks = None                                       # yield-reentry (2)
         d.append_yield_note_handback()
         if self._yield_window():
             d.append_yield_window_offer()                            # yield-rules Y2: off, never called
         return self._begin_reentry(request)
+
+    def _w2r_wait_for_yield_sample(self):
+        """Let Core retire the yielded append's queued sample before the one-shot window offer."""
+        d = self.driver
+        if not getattr(d, '_w2_released', False) or self.manual_owned or not self._yield_window():
+            return False
+        y = d._yield
+        w = y.get('window')
+        if (not w or w['appends'] >= self.controller.yield_window_max or d.stop_kind or d.error
+                or y.get('append_aborted') or y.get('handback_expired') or y.get('handback_skipped')):
+            return False
+        append = y['append']
+        uid = append.request_id
+        if (self.scheduler.requests.get(uid) is not append or append.num_output_tokens
+                or not self._handback_scheduled(append)):
+            return False
+        # Scheduling advances the frontier before the PP result reaches update_from_output.
+        if any(uid in out.num_scheduled_tokens and uid not in out.finished_req_ids
+               for _, out, _ in self.engine.batch_queue):
+            return not d.append_yield_handback_step()
+        return False
+
+    # -- B1 (FLASH_S5_YIELD_FAST_HANDBACK, default 0; only reached with fast_handback) -----------------------------------
+    def b1_install(self):
+        self.fast_handback = True
+        self.driver.b1_fast = True
+        self.b1_skips, self.b1_proof_generation, self.b1_wait = 0, None, None
+        self.b1_counts = dict(between=0, exit=0, refused={}, served=0, left=0, finished=0, bound=0, bound_returns=0,
+                              eager_wait_ticks=0, census_refused_after_skips=0, max_skips=0, proofs=0)
+        self._b1_log('installed', 'every-%d,tail-ticks-%d' % (B1_CENSUS_EVERY, O3_TAIL_TICKS))
+
+    def _b1_log(self, event, why):
+        """One engine-log line per B1 event (at most a few per yield handback): the event, why, and the counts row."""
+        try:
+            import json
+            from .engine_driver import _progress_logger
+            _progress_logger().info('flash-s5 b1 %s why=%s skips=%d record=%s', event, why, self.b1_skips,
+                                    json.dumps(self.b1_record(), sort_keys=True, separators=(',', ':')))
+        except Exception:
+            self.decline_totals['read_errors'] += 1
+
+    def b1_record(self):
+        """Bounded status row (counts only, no request UID)."""
+        return dict(on=1, every=B1_CENSUS_EVERY, skips=self.b1_skips, pending=int(self.b1_pending is not None),
+                    **{k: (dict(v) if type(v) is dict else v) for k, v in self.b1_counts.items()})
+
+    def _b1_proved(self):
+        """A full proof armed this split residency: today's census, or the FULL entry's barrier, identity and enter_split."""
+        self.b1_counts['proofs'] += 1
+        self.b1_skips, self.b1_proof_generation = 0, self.driver.route_generation
+
+    def _b1_census_refused(self):
+        """Today's census refused after skipped ones: a worker/scheduler disagreement the skips did not see (counted, logged);
+        the caller's refusal returns FULL and today's re-entry runs."""
+        skips = self.b1_skips
+        if skips:
+            self.b1_counts['census_refused_after_skips'] += 1
+        try:
+            from .engine_driver import _progress_logger
+            _progress_logger().info('flash-s5 b1 census-refused skips=%d every=%d generation=%s', skips, B1_CENSUS_EVERY,
+                                    self.driver.route_generation)
+        except Exception:
+            self.decline_totals['read_errors'] += 1
+
+    def _b1_refuse(self, why):
+        table = self.b1_counts['refused']
+        table[why] = table.get(why, 0) + 1
+        self._b1_log('refused', why)
+        return None
+
+    def _b1_census_due(self, append, *, before_commit=False):
+        """Does the cohort still have a valid, unexpired four-rank proof?"""
+        d, s = self.driver, self.scheduler
+        if getattr(d, '_w2_released', False):
+            return 'mtp'                        # lead ruling 25 Nov (READING d4c85bd7 accepted): the skip is K0-only
+        if (self.b1_proof_generation is None or self.b1_proof_generation != d.route_generation
+                or self.o3_split_generation != d.route_generation):
+            return 'generation'
+        if self.b1_skips + 1 >= B1_CENSUS_EVERY:
+            return 'every-%d' % B1_CENSUS_EVERY
+        others = [r for r in s.running if r is not append]
+        if any(r.is_prefill_chunk or r.num_computed_tokens < r.num_prompt_tokens for r in others):
+            return 'cohort-prefill'
+        if not {r.request_id for r in others} <= self.o3_ledger:
+            return 'cohort'                    # a member the last proof did not see (finishes only may leave)
+        if len(others) + 1 > min(MAX_COHORT, s.max_num_running_reqs) or not self._o3_covers(len(others) + 1):
+            return 'counts'
+        if getattr(d, 'graph_event_floor', None) is not None:
+            return 'fit-floor'
+        if before_commit:
+            return None  # policy lookup only; the staged driver must qualify the live predecessor before allocating.
+        if (d.active or self.controller.active or d.tx is not None or d._retained is not None
+                or d.admission_intent() is not None or not d._split_ready):
+            return 'driver-owned'
+        if (d._control is not None or d._inflight or d._route_exchange() is not None
+                or d._return_pending is not None):
+            return 'control'
+        return None
+
+    def b2_outside_choice(self, predecessor):
+        """Select a fresh run on A's proven SPLIT generation. A still owns the public intent."""
+        d, s, c = self.driver, self.scheduler, self.controller
+        a = predecessor.request
+        if (not self.fast_handback or d._yield is not None or self._request() is not a
+                or not self.bound_intent(d.admission_intent() or {})
+                or self._gate_site(o3=True, terminal_peer=True) is not None
+                or self._b1_census_due(a, before_commit=True) is not None
+                or (s.running and self._cohort() is None)):
+            return None
+        queue = c._queue(s)
+        if not queue:
+            return None
+        request = queue.peek_request()
+        if self.rejected.get(request.request_id, lambda: None)() is request:
+            return None
+        plan = self._plan(request)
+        if plan is None:
+            return None
+        # A's publication could change the ranking of *another* pending bulk.
+        # Serialize that competition unless every eligible contender has an independent prefix.
+        if c.shortest_bulk and len(queue) > 1 and c.append_yield and plan['end'] - plan['start'] > c.append_yield.max_new:
+            for contender in islice(queue, BULK_PICK_CANDIDATES):
+                if c._b2_prefix_stable(s, predecessor, contender, 0):
+                    continue
+                if self._plan_state_site(contender) is not None:
+                    return None
+                if self._residue():
+                    _, hit, _, _ = residue_hit(s, contender, self._floor(), self._native_end(contender))
+                else:
+                    _, hit, _ = s.kv_cache_manager.get_computed_blocks(contender)
+                if not c._b2_prefix_stable(s, predecessor, contender, hit):
+                    return None
+            request, plan = self._shortest_bulk(queue, request, plan)
+        return request, plan
+
+    def _b2_outside_promote(self, record, predecessor, *, cancelled):
+        """Publish B's own intent after A committed or all its owned abort acknowledgements settled."""
+        d = self.driver
+        y, path, tx, intent = record.b2_window
+        if (y is not None or d._yield is not None or path != 'outside' or tx.request_uid != predecessor.request_id
+                or self.request_ref() is not predecessor or d.admission_intent() != intent
+                or self.selection_seq != intent['selection_seq'] or intent['request_uid'] != tx.request_uid
+                or intent['route_generation'] != d.route_generation or d.controller.parked is not record
+                or self.scheduler.requests.get(record.request.request_id) is not record.request):
+            raise E3ContractError('outside successor lost its admission owner')
+        self.completed += int(not cancelled)
+        running = frozenset(r.request_id for r in self.scheduler.running)
+        if not running <= self.o3_ledger:
+            raise E3ContractError('outside successor observed an unproved decoder')
+        self.o3_ledger = running
+        if not cancelled:
+            self.o3_ledger |= {tx.request_uid}
+            self.b1_pending = dict(request=predecessor, uid=tx.request_uid, ticks=0, bound=False, counted=False)
+        self.b1_skips += 1
+        self.b1_counts['max_skips'] = max(self.b1_counts['max_skips'], self.b1_skips)
+        self.selection_seq += 1
+        self.request_ref = weakref.ref(record.request)
+        self.plan, self.cohort = record.b2_outside_plan, tuple(sorted(self.o3_ledger))
+        self.holds.pop(record.request.request_id, None)
+        self._decline_pending.pop(record.request.request_id, None)
+        # B's first piece already passed the admission counter before promotion.
+        self.schedule_before, self.admitted_before = self.controller._schedule_seq, self.controller.admitted - 1
+        self.pending, self.o3_joined = None, None
+        d._record('admission_disarmed', phase=intent['phase'], seq=intent['seq'],
+                  reason='b2-outside', route_generation=d.route_generation)
+        d._publish_admission_intent(PHASE, self)
+        record.b2_window = None
+        self._o3_gap_close()
+        self._note('armed', route_generation=d.route_generation, o3=1, b2=1, reason='outside')
+
+    def b2_window_choice(self, predecessor):
+        """Look ahead at B1's next append or bulk resume. No admission, handback or window publication."""
+        d, c, s = self.driver, self.controller, self.scheduler
+        y = d._yield
+        if (not getattr(c, 'b2_terminal', False) or not self.fast_handback or not self._yield_window()
+                or not c.yield_window_fix or not d._split_ready or y is None or not y.get('window')
+                or y['phase'] != 'append' or c.parked is not predecessor or predecessor is None
+                or predecessor.failed or c.successor is not None or self.b1_pending is not None
+                or d._o3_handback is not None or d.error is not None or d.stop_kind is not None
+                or d._return_pending is not None or d._control is not None or d._route_exchange() is not None):
+            return None
+        a, bulk, window = y['append'], y['bulk'], y['window']
+        if (predecessor.request is not a or s.requests.get(a.request_id) is not a
+                or self._request() is not bulk or not self.bound_intent(d.admission_intent() or {})
+                or not predecessor.admission.terminal or predecessor.admission.remaining_tokens != 1
+                or self._o3_keeps_split(a.request_id, 1, before_commit=True) is not None
+                or self._b1_census_due(a, before_commit=True) is not None or self._reentry_plan(bulk) is None):
+            return None
+        if window['appends'] >= c.yield_window_max:
+            return 'exit', bulk
+        key = y['key']
+        scan = d._yield_scan
+        original = scan[1] if scan is not None and scan[0] == key else set()
+        visited = set(original)
+        candidate = c.append_yield_candidate(s, bulk, self.decode_counts, exclude=d._yield_refused.get(key, ()),
+                                             seen=visited, extra=int(all(r is not a for r in s.running)))
+        # A's commit can make a declined prefix eligible. Serialize rather than pass over that owner.
+        examined = visited - original
+        if candidate is None:
+            return None if examined else ('exit', bulk)
+        if examined != {candidate.request_id}:
+            return None
+        return 'between', candidate
+
+    def _b1_try(self, bulk, append):
+        """The yield's kept split handback: continue in this tick. None runs today's split tail (_o3_enter_tail)."""
+        d = self.driver
+        uid = append.request_id
+        if self.b1_pending is not None:
+            return self._b1_refuse('pending')
+        if self.scheduler.requests.get(uid) is not append or self._finished(append):
+            return self._b1_refuse('left')
+        if getattr(d, '_w2_released', False) and not self.manual_owned and append.num_output_tokens == 0:
+            # Released MTP-1: the padded handback is an eager stock step, and no native piece may open on a rank beside it.
+            # Wait, unpaused, until its sample landed (stock schedules it: nothing is armed yet).
+            w = self.b1_wait
+            ticks = 1 if w is None or w[0] != uid else w[1] + 1
+            if ticks > O3_TAIL_TICKS:
+                self.b1_wait = None
+                return self._b1_refuse('eager-bound')
+            self.b1_wait = (uid, ticks)
+            self.b1_counts['eager_wait_ticks'] += 1
+            return False
+        self.b1_wait = None
+        why = self._b1_census_due(append)
+        if why is not None:
+            return self._b1_refuse(why)
+        plan = self._reentry_plan(bulk)
+        if plan is None:
+            return self._b1_refuse('no-reentry-plan')
+        return self._b1_continue(append, plan)
+
+    def b2_commit_ready(self, record, path):
+        d, y = self.driver, self.driver._yield
+        if path == 'outside':
+            a = self._request()
+            return (a is not None and y is None and self.b1_pending is None
+                    and self.bound_intent(d.admission_intent() or {})
+                    and self._b1_census_due(a, before_commit=True) is None)
+        if y is None or y['phase'] != 'handback' or self.b1_pending is not None:
+            return False
+        a = y['append']
+        if self._b1_census_due(a, before_commit=True) is not None or self._reentry_plan(y['bulk']) is None:
+            return False
+        if path == 'between':
+            extra = int(all(r is not a for r in self.scheduler.running))
+            return self.controller.append_yield_still_held(self.scheduler, record.request, self.decode_counts,
+                                                           extra=extra)
+        return path == 'exit' and record.request is y['bulk']
+
+    def b2_commit_window(self, record, path):
+        d, y = self.driver, self.driver._yield
+        plan = self._reentry_plan(y['bulk'])
+        if (plan is None or y['phase'] != 'handback' or d.controller.parked is not record
+                or self.b1_pending is not None or self._b1_census_due(y['append'], before_commit=True) is not None):
+            raise E3ContractError('window successor lost its split proof')
+        self._b1_continue(y['append'], plan, reserved=(record, path))
+        d._note_yield_begin(record.transaction)
+        record.b2_window = None
+
+    def _b2_stage_window(self, record, path):
+        d = self.driver
+        y = d._yield
+        w = y['window']
+        staged = path == 'between'
+        w['offer_path'] = 'o3'
+        if staged:
+            if d._yield_scan is None or d._yield_scan[0] != y['key']:
+                d._yield_scan = (y['key'], set())
+            d._yield_scan[1].add(record.request.request_id)
+            w['next'], w['tail'] = record.request, False
+            d._yield_journal(y, 'window_next', index=w['appends'] + 1, tail_handback=False,
+                             route_generation=d.route_generation)
+        else:
+            if path != 'exit' or record.request is not y['bulk']:
+                raise E3ContractError('invalid reserved window successor')
+            w['next'] = None
+            w['end'] = 'bound' if w['appends'] >= self.controller.yield_window_max else 'none-waiting'
+        return staged
+
+    def b2_cancelled_predecessor(self, record, begun):
+        """A's cancellation closes only A. The already-admitted B retains its own row and window slot."""
+        d = self.driver
+        y, path, tx, intent = record.b2_window
+        if path == 'outside':
+            a = record.b2_outside_owner
+            if self._b1_census_due(a, before_commit=True) is not None:
+                # B already owns its first piece. Its cancelled predecessor cannot
+                # authorize another piece on a route with an expired proof.
+                d._b2_drain_return = record.transaction
+                d._admission_intent = None
+                record.b2_window = None
+                return
+            self._b2_outside_promote(record, a, cancelled=True)
+            return
+        if (y is not d._yield or y['phase'] != 'append' or y['append'].request_id != tx.request_uid
+                or d.admission_intent() != intent or self.b1_pending is not None):
+            raise E3ContractError('cancelled window predecessor differs from reservation')
+        d._yield_stop('abort', cause='caller')
+        staged = self._b2_stage_window(record, path)
+        d.append_yield_set_phase('reenter')
+        if staged:
+            if not d.append_yield_window_begin():
+                raise E3ContractError('surviving window append cannot resume')
+        else:
+            d.append_yield_set_phase('resume')
+        self.b1_skips += 1
+        self.b1_counts['max_skips'] = max(self.b1_counts['max_skips'], self.b1_skips)
+        record.b2_window = None
+        if begun:
+            d._note_yield_begin(record.transaction)
+
+    def _b1_continue(self, append, plan, *, reserved=None):
+        """Today's split re-entry minus its tail wait, drain and census: offer, reenter, arm, then begin or resume."""
+        d, s = self.driver, self.scheduler
+        uid = append.request_id
+        self.b1_skips += 1
+        self.b1_counts['max_skips'] = max(self.b1_counts['max_skips'], self.b1_skips)
+        self.o3_ledger = frozenset(r.request_id for r in s.running) | {uid}
+        self.b1_pending = dict(request=append, uid=uid, ticks=0, bound=False, counted=False)
+        if append.num_output_tokens > 0:
+            d.append_yield_note_handback()          # released MTP-1: sampled already, as today's tail counts it
+            self.b1_pending['counted'] = True
+        if reserved is None:
+            staged = self._yield_window() and d.append_yield_window_offer() is not None
+        else:
+            staged = self._b2_stage_window(*reserved)
+        d.append_yield_set_phase('reenter')
+        self.plan, self.cohort, self.o3_joined = plan, tuple(sorted(self.o3_ledger)), None
+        self.old_pause = s.pause_state
+        self._pause(type(self.old_pause).PAUSED_ALL)
+        try:
+            d._control_route = None
+            if reserved is None:
+                self._internal = True
+                try:
+                    d._arm_admission(PHASE)
+                finally:
+                    self._internal = False
+            self.phase = 'native'
+            self.schedule_before = self.controller._schedule_seq
+            self.admitted_before = self.controller.admitted
+            self.pending, self.reentry = None, False
+            begun = staged and d.append_yield_window_begin()
+            if reserved is not None and staged != begun:
+                raise E3ContractError('reserved window request left before handback')
+            if not begun:
+                d.append_yield_set_phase('resume')
+        finally:
+            self._pause(self.old_pause)
+        self.o3_counts['yield_kept'] += 1
+        self.b1_counts['between' if begun else 'exit'] += 1
+        self._note('armed', route_generation=d.route_generation, o3=1, yield_kept=1, b1=1, skips=self.b1_skips,
+                   reason='b1-between' if begun else 'b1-exit')
+        self._b1_log('armed', 'between' if begun else 'exit')
+        return True
+
+    def _b1_watch(self):
+        """The pending row (head of every tick): served, left or bounded; the split seam's permit ends once stock took it."""
+        p, d = self.b1_pending, self.driver
+        request, uid = p['request'], p['uid']
+        if self.scheduler.requests.get(uid) is not request:
+            return self._b1_close('left')
+        if request.num_output_tokens > 0:
+            if not p['counted']:
+                d.append_yield_note_b1_served()
+            return self._b1_close('served')
+        if self._finished(request):
+            return self._b1_close('finished')
+        if d.o3_handback_uid() == uid and self._handback_scheduled(request):
+            d.o3_handback_clear('b1-scheduled')
+        p['ticks'] += 1
+        if p['ticks'] <= O3_TAIL_TICKS:
+            return None
+        if not p['bound']:
+            p['bound'] = True
+            self.b1_counts['bound'] += 1
+            self._b1_log('bound', 'tail-ticks-%d' % O3_TAIL_TICKS)
+        if (d.o3_handback_uid() == uid and d.tx is None and d._retained is None and d._split_ready
+                and d._return_pending is None):
+            # Unscheduled past the bound: today's FULL return, between chunks (o3_return_full needs no row retained).
+            self.b1_counts['bound_returns'] += 1
+            d.o3_return_full('b1-tail-bound')
+            return self._b1_close('bound')
+        return None
+
+    def _b1_close(self, why):
+        p, self.b1_pending = self.b1_pending, None
+        if self.driver.o3_handback_uid() == p['uid']:
+            self.driver.o3_handback_clear('b1-' + why)
+        if why != 'bound':
+            self.b1_counts[why] += 1
+        self._b1_log('closed', why)
+        return None
 
     def _yield_window(self):
         """yield-rules Y2 (FLASH_S5_YIELD_WINDOW): the controller's flag; off, no window call is made."""
@@ -1520,6 +1987,11 @@ class AutoArmPolicy:
                     return ('barrier-clean', rank, None, None)
                 elif row.get('drained_streams', 0) <= 0:
                     return ('drained-streams', rank, row.get('drained_streams', 0), 1)
+            if capability and _spec_caps.spec_on(self.scheduler.vllm_config):
+                _spec_caps.record(rows)     # D3 P5: _proof's spec check, in _proof's order
+                lack = _spec_caps.missing(bool(self.cohort))
+                if lack:
+                    return ('spec-caps', None, len(lack), 0)
             return ('none', None, None, None)
         except Exception:
             self.yrs_counts['errors'] += 1
@@ -1582,12 +2054,13 @@ class AutoArmPolicy:
         self._rollback('request-changed-or-admission-refused')
         return False
 
-    def _gate_site(self, o3=False):
+    def _gate_site(self, o3=False, *, terminal_peer=False):
         s, d = self.scheduler, self.driver
         if self.manual_owned:
             return 'gate-manual-owned'
         # lane-o3: the split tail selects on the route it keeps; nothing else may be owned.
-        if ((d._split_ready and not o3) or d.active or d.admission_intent() is not None or d._control_route is not None
+        if ((d._split_ready and not o3) or (not terminal_peer and (d.active or d.admission_intent() is not None))
+                or d._control_route is not None
                 or (o3 and (not d._split_ready or d._return_pending is not None))):
             return 'gate-route-or-work'
         if not d._bootstrapped:
@@ -1601,7 +2074,7 @@ class AutoArmPolicy:
         if getattr(self.engine, 'batch_queue', None) is None:
             return 'gate-no-batch-queue'
         if (getattr(s.vllm_config.parallel_config, 'data_parallel_size', None) != 1
-                or getattr(s.vllm_config, 'speculative_config', None) is not None
+                or (_spec_caps.spec_on(s.vllm_config) and (not getattr(d, '_w2_released', False) or _spec_caps.refuses(s, probe=True)))     # D3 P5: spec caps in place of every spec config
                 or getattr(s, 'connector', None) is not None):
             return 'gate-config'
         if callable(getattr(self.engine, 'is_running', None)) and not self.engine.is_running():
@@ -1812,6 +2285,11 @@ class AutoArmPolicy:
                     return False
             elif not observation and (row.get('barrier_clean') is not True or row.get('drained_streams', 0) <= 0):
                 return False
+        if capability and _spec_caps.spec_on(self.scheduler.vllm_config):
+            # D3 P5: every rank must provide the caps this cohort needs (decode caps with live decoders)
+            _spec_caps.record(rows)
+            if _spec_caps.missing(bool(self.cohort)):
+                return False
         if capability:
             covered = None
             for row in rows:
@@ -1824,12 +2302,25 @@ class AutoArmPolicy:
         """One bounded tick. True bypasses stock; False allows existing Core work."""
         d = self.driver
         self._settle_declines()
+        if self.b1_pending is not None:
+            self._b1_watch()
         if not self.active:
             if self.cooldown:
                 self.cooldown = False
                 self._decline('cooldown')
                 return False
-            if not self._select():
+            released_split = (getattr(d, '_w2_released', False) and not self.manual_owned and d._split_ready)
+            if released_split:
+                # Only continue an acknowledged generation with the old owner ledger; a new
+                # cohort must pass _o3_census_begin, the four-worker census and _o3_arm.
+                if (not self.o3 or self.o3_split_generation != d.route_generation or d._return_pending
+                        or d._route_exchange() is not None or d.active or d.admission_intent() is not None):
+                    return False
+                if not self._select(o3=True):
+                    if (self.controller._queue(self.scheduler) or not self.scheduler.running):
+                        return self._drain_kept_split('w2r-no-eligible-split-head')
+                    return False
+            elif not self._select():
                 return False
         if self.phase == 'native':
             request = self._request()
@@ -2010,6 +2501,8 @@ class AutoArmPolicy:
                 self.control_inwait.close(True)
             # lane-o3: this split residency's proven cohort and the generation the identity counts hold for
             self.o3_ledger, self.o3_split_generation, self.o3_joined = frozenset(self.cohort), d.route_generation, None
+            if self.fast_handback:
+                self._b1_proved()                    # B1: barrier, identity and enter_split proved this residency
             self.phase = 'native'
             self.schedule_before = self.controller._schedule_seq
             self.admitted_before = self.controller.admitted
@@ -2027,6 +2520,8 @@ class AutoArmPolicy:
         elif self.phase == 'o3_census':
             self.pending = None
             if not self._o3_proof(result):
+                if self.fast_handback:
+                    self._b1_census_refused()
                 return self._o3_refuse('census')
             if self._request() is None or self._o3_plan(self._request()) != self.plan or self._cohort() != self.cohort:
                 return self._o3_refuse('selection-changed-after-census')

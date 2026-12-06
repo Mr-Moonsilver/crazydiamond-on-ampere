@@ -131,11 +131,42 @@ def read(runner):
     return dict(counters=sel.counters(), order=order(runner))
 
 
+FRESH_DISC_ENV = 'FLASH_D3_FRESH_DISC_GDN'
+
+
+def fresh_disc_select(sel, env):
+    """D3 fresh-disc build-3: the diagnostic metadata-on arm's explicit, default-off permission.
+
+    Unset or '0': nothing; the Selector stays not selected, as on every other serve. '1': only beside released MTP-1
+    with W2 decode and P4-B's spec path on (FLASH_D3_W2R_RELEASED, FLASH_D3_W2_DECODE and FLASH_ATTN_META_GDN_SPEC all
+    '1'), and only when this rank's registered GdnBatch carries attn_meta_spec's SpecBatch for this model state at
+    num_speculative_tokens 1. Then the Selector is selected once, here, before the first RPC. Anything else refuses
+    (startup fails). The launcher, the readback and the engine driver refuse the permission outside that arm too.
+    """
+    value = env.get(FRESH_DISC_ENV, '0')
+    if value not in ('0', '1'):
+        raise AttnMetaSelectError(FRESH_DISC_ENV + ' must be 0 or 1')
+    if value == '0':
+        return False
+    if tuple(env.get(k) for k in ('FLASH_D3_W2R_RELEASED', 'FLASH_D3_W2_DECODE', 'FLASH_ATTN_META_GDN_SPEC')) != ('1', '1', '1'):
+        raise AttnMetaSelectError('fresh-disc GDN permission outside the released MTP-1 metadata-on arm')
+    from . import attn_meta_spec
+    spec = getattr(sel.batch, 'spec', None)
+    if type(spec) is not attn_meta_spec.SpecBatch or spec.mstate is not sel.mstate:
+        raise AttnMetaSelectError('fresh-disc GDN needs the registered P4-B spec builder')
+    if sel.mstate.vllm_config.num_speculative_tokens != attn_meta_spec.NUM_SPEC:
+        raise AttnMetaSelectError('fresh-disc GDN needs num_speculative_tokens=1')
+    sel.selections += 1
+    sel.selected = True
+    return True
+
+
 def startup(runner, is_profiling=False, *, env=None, rank=None, logger=None):
     """s5_startup's call at initialize_kv_cache: install when on, and log the order line. Off: nothing, no import."""
     if is_profiling or not enabled(env):
         return None
     sel = install(runner, env=env)
+    fresh_disc_gdn = fresh_disc_select(sel, os.environ if env is None else env)    # D3 fresh-disc b3
     facts = order(runner)
     if rank is None:
         try:
@@ -153,6 +184,10 @@ def startup(runner, is_profiling=False, *, env=None, rank=None, logger=None):
             import logging
             logger = logging.getLogger(__name__)
     logger.info(line)
+    if fresh_disc_gdn:
+        logger.info('flash-d3 fresh-disc-gdn selected rank=%s selected=%d batch=%s spec=%s num_spec=%d'
+                    % (rank, int(sel.selected), type(sel.batch).__name__, type(sel.batch.spec).__name__,
+                       sel.mstate.vllm_config.num_speculative_tokens))
     return sel
 
 

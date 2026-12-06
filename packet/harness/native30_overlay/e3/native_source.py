@@ -112,12 +112,12 @@ def verify_kv_layout(runner, layer_names):
             continue
         cache_spec = getattr(spec, 'kv_cache_spec', None)
         block_size = getattr(cache_spec, 'block_size', None)
-        if block_size != PAGE_ROWS:
+        if block_size != PAGE_ROWS or block_sizes[group] != block_size:
             raise NativeLayoutError(
-                'QSA scheduler page size is not the 4048-row transport page')
+                f'QSA scheduler page size disagrees with the {PAGE_ROWS}-row transport page')
         if kernel[group] != PAGE_ROWS:
             raise NativeLayoutError(
-                'QSA kernel block size is not the 4048-row transport page')
+                f'QSA kernel block size disagrees with the {PAGE_ROWS}-row transport page')
         expected = block_sizes[group] // kernel[group]
         if expected != bpk[group]:
             raise NativeLayoutError(

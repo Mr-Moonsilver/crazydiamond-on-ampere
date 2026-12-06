@@ -457,6 +457,10 @@ def _native_inventory(native):
     if os.environ.get('FLASH_S5_AUTO_ARM', '0') == '1':
         from .native_auto_arm import worker_capability
         inventory['auto_arm_decode'] = worker_capability(native)
+    if getattr(getattr(getattr(native, 'runner', None), 'vllm_config', None), 'speculative_config', None) is not None:
+        # D3 P5 (phaseb seam_p5_worker.py): this rank's installed spec caps, for the identity proof
+        from .spec_caps import inventory as _spec_inventory
+        inventory['spec_caps'] = _spec_inventory()
     state = native.state
     owner = native.decode_owner
     inventory.update({

@@ -218,6 +218,9 @@ def admission_to_chunk(record):
         state_epoch=record.state_epoch,
         native_end=getattr(record, 'native_end', 0),
         mm=getattr(record, 'mm', None),
+        draft_lookahead=getattr(record, 'draft_lookahead', -1),     # D3 P8
+        g2_checkpoint=getattr(record, 'g2_checkpoint', 0),          # G2
+        g2_blocks=getattr(record, 'g2_blocks', ()),
     )
 
 

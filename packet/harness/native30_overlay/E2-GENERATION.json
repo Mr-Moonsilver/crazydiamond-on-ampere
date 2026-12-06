@@ -2,11 +2,11 @@
   "base_files": {
     "core/block_pool.py": "7f781378710e616624f87d95ccc7b245e1e741c85f3751268e672c2a262038e8",
     "core/scheduler.py": "4d797e5ab6c5abaa06229dd88035ceede7562f1dbe054bdf7ad59be659c04c87",
-    "core/single_type_kv_cache_manager.py": "c6b8ed3235f5db9110c44f5de0991d796a97a9aafa6cb2706df134fca18d7f18",
+    "core/single_type_kv_cache_manager.py": "c49dcf97240537443c956c249b9c0e2baf3c5c77a6afeec28eb0a2a48de2ac18",
     "model_runner_v2.py": "a49588ad1ab173b1b5b1695d28fa64da7bbfc5a13d7d32d7aaaf9781879069a2",
     "ops_qsa.py": "5a0d962022ec4e47809fa072d2b13745c84413de894048e67f10c3c10a45d51b",
     "qsa.py": "4ad6e74fe6a6d2678f3944ca4780c61c32e56680da2456869a789d12ef860c69",
-    "vision/model.py": "67a33b190c7466be079dd87a0517004959d2aec0dc8cdbdc191faccbf22ed067"
+    "vision/model.py": "a1a7712b188238c0ca2f29522ef0b65a8f17efe64181b54a7636990a7a1b518e"
   },
   "base_manifest_sha256": "eb5c797fffcb29ac1f1069573a9e2f4eb87534687a41304c5d540f791df7f0d8",
   "changed_source_pins": {
@@ -40,7 +40,7 @@
   ],
   "incremental_kv_bytes": 0,
   "preserved_submanifests": {
-    "vision/SHA256SUMS": "03b69d278b4a54a1efb75db3ffae8998be725fb25f5427a5702f6198639a47d8"
+    "vision/SHA256SUMS": "8c8b75d8821ad2db71377311226a8453778afcb426037665c596a786026a87e1"
   },
   "reference_source_pins": {
     "config/__init__.py": "56fb0cb1598d297e4f95a97e5d86dc624145d1532f5faa432b7d2834d7155bd5",
@@ -52,5 +52,5 @@
   "schema": 1,
   "status": "offline-generated; owner gates required",
   "telemetry_generator_sha256": "2c22709970bcff8123f43ee7724441cf430c17f1da02963d88d48168e80b9086",
-  "vision_manifest_sha256": "03b69d278b4a54a1efb75db3ffae8998be725fb25f5427a5702f6198639a47d8"
+  "vision_manifest_sha256": "8c8b75d8821ad2db71377311226a8453778afcb426037665c596a786026a87e1"
 }

@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# [crazydiamond-on-ampere] MODIFIED vLLM FILE. Base: vLLM commit dc36fcce902a63eab06c1b93a5c4a5ee178a0c56,
-# [crazydiamond-on-ampere] upstream path vllm/models/qwen4_exp/nvidia/ops/qsa.py. Changed by the Flash-Next engine overlay (build-6).
-# [crazydiamond-on-ampere] Apache-2.0 like the original; see NOTICE and PROVENANCE.md in the repository root.
 """Triton kernels for Qwen4Exp QSA sparse attention and cache updates."""
 
 from __future__ import annotations
@@ -64,6 +61,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_N: tl.constexpr,
     CACHE_SLOTS: tl.constexpr = 1,
     USE_CACHE: tl.constexpr = False,
+    seq_lens=None, starts=None, claims=None, stats=None, D3: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -147,6 +145,15 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             tag = tl.load(tags_ptr + cache_req * CACHE_SLOTS + slot,
                           mask=valid & in_cache_range, other=-1)
             hit = valid & in_cache_range & (tag == logical_token)
+
+            if D3 and kv_head == 0:
+                c = tl.load(seq_lens + safe_request) - (
+                    tl.load(starts + safe_request + 1) - tl.load(starts + safe_request))
+                # A freshly copied tag has claim == logical_token. An old hit was kept.
+                winner = tl.load(claims + cache_req * CACHE_SLOTS + slot, mask=hit, other=-1)
+                stale = tl.sum((hit & (logical_token >= c) & (winner != logical_token)).to(tl.int32), axis=0)
+                if stale > 0:
+                    tl.atomic_add(stats + 2, stale.to(tl.int64))
             cache_row = cache_kv_ptr + cache_req * stride_c_req + slot * stride_c_slot + kv_head * stride_c_head
             key_ptrs = tl.where(hit[None, :], cache_row[None, :] + dim_offsets[:, None], key_ptrs)
             value_ptrs = tl.where(hit[:, None], cache_row[:, None] + HEAD_DIM + dim_offsets[None, :], value_ptrs)
@@ -231,6 +238,30 @@ def _qsa_rowcache_select(
     valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
     slot = safe_token % CACHE_SLOTS
     return token, valid, cache_req, slot, tl.maximum(physical_page, 0).to(tl.int64), safe_token % PAGE_SIZE
+
+
+
+@triton.jit
+def _d3_invalidate(tags, row_map, seq_lens, starts, stats,
+                   SLOTS: tl.constexpr, ROWS: tl.constexpr, TILE: tl.constexpr,
+                   VERIFY: tl.constexpr):
+    request = tl.program_id(0)
+    tile = tl.program_id(1)
+    row = tl.load(row_map + request)
+    qlen = tl.load(starts + request + 1) - tl.load(starts + request)
+    active = (qlen > 0) & (row >= 0) & (row < ROWS)
+    committed = tl.load(seq_lens + request) - qlen
+    slot = tile * TILE + tl.arange(0, TILE)
+    ptr = tags + tl.maximum(0, row) * SLOTS + slot
+    valid = active & (slot < SLOTS)
+    tag = tl.load(ptr, valid, other=-1)
+    discard = valid & (tag >= 0) & (tag >= committed)
+    tl.store(ptr, -1, mask=discard)
+    removed = tl.sum(discard.to(tl.int32), axis=0)
+    if removed > 0:
+        tl.atomic_add(stats + 1, removed.to(tl.int64))
+    if VERIFY and tile == 0 and active:
+        tl.atomic_add(stats, 1)
 
 
 @triton.jit(do_not_specialize=["num_requests", "num_cache_reqs", "num_cache_blocks"])
@@ -1247,6 +1278,8 @@ def qsa_sparse_paged_attention(
         BLOCK_N=block_n,
         CACHE_SLOTS=cache_slots,
         USE_CACHE=rowcache is not None,
+        **(dict(seq_lens=rowcache[8], starts=rowcache[9], claims=rowcache[3],
+                stats=rowcache[10], D3=True) if rowcache is not None and len(rowcache) == 11 else {}),
         num_warps=partial_warps,
         num_stages=2,
     )

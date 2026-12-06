@@ -23,11 +23,20 @@ Where stock is faster: a fresh long prompt with nothing else queued (first of 8 
 
 Against [Strata](https://github.com/Niko1221/Strata) 0.2.20 on the same box and the same 8-agent replay: **1,005 vs 225 agent turns per hour** (285 in Strata's concurrent-prefill mode). Strata decodes a single request faster (83–96 vs 76–78 tok/s). See [Measured against Strata](#measured-against-strata-on-the-same-box).
 
+### Latest release: SB2 (6 Dec 2026) and MTP-1 (MFL1) notes
+
+This repository now carries **SB2 (`combo-sb2-g2k1-1`, mode `111`, overlay `ae5d049c`)**, superseding build-6 in production:
+
+- **What changed over build-6:** adds `B1` fast handback (`FLASH_S5_YIELD_FAST_HANDBACK=1`), `G2` tail folding (`FLASH_S5_G2_TAIL_FOLD=1`), `B2` k0 terminal (`FLASH_S5_B2_K0_TERMINAL=1`), `K1` GDN `in_proj_ba` decode-graph overlap (`FLASH_GDN_BA_OVERLAP=1`), `M16` transient tensor release, host-backed input embeddings (`FLASH_HOST_EMBED=first`), PP unused-weight omission (`FLASH_S5_DROP_UNUSED_PP_WEIGHTS=1`), 3,344-token native prefill chunks (`FLASH_S5_CHUNK_TOKENS=3344`), and the `d3/` MTP-1 hooks (off by default in SB2).
+- **Measured on 4 × RTX 3090 (paired 8-agent replay):** **965.1 turns/h** vs **830.1 turns/h** for build-6 at the common cutoff, with fresh first-token latency (p50) reduced from **38.7 s** (build-6) and **84.1 s** (stock chunked prefill) down to **25.2 s**, while passing simultaneous **8 × 200k** residency and **156/156** strict JSON-schema / structured-output checks with zero errors.
+- **Optional MTP-1 (`MFL1`):** `d3/` MTP-1 support is included in the overlay with an example config at `examples/vllm-flash-mfl1-mtp.defaults.example`. On pinned vLLM `v0.29.1rc1`, enabling MTP-1 under `PP > 1` alongside XGrammar structured outputs requires `examples/mfl1g1-mtp-scheduler-guard.patch` (fixed upstream in vLLM PR `#63219`).
+- **Next-generation refactor architecture:** see `docs/POTENTIAL-DEVELOPMENT-PATH-V2.md`.
+
 Records: live decode from the engine's Prometheus metrics on the serving port (`vllm:generation_tokens_total`, `vllm:num_requests_running`), build-6 speed probe `fri20-n7/decide-m2.stdout` (`40fb56bb`), build-6 fit run `g4/arm-result.json` (`fe789e09`), matched stock fit `w23-fit-result.json` (`9ed2507f`), replay `cxfx42-read/cx.json` (`871227cb`) and `registered.txt` (`35bb6148`), solo prefill `m3a/decide.stdout` (`6b948c44`).
 
 ## What this is
 
-This repository holds the working version of our inference engine for **Qwen3.8-Flash-Next**, a large mixture-of-experts language model, running on **four NVIDIA RTX 3090 cards** (Ampere generation, 24 GB each) split as **TP2 × PP2**: two pipeline stages of 24 layers each, and each stage a tensor-parallel pair of GPUs. A **fifth RTX 3090** runs the vision encoder for images. The engine is an **overlay on vLLM**: it keeps the stock vLLM container image and mounts its own Python modules and two small CUDA helpers over it. It serves up to **8 agent sessions at once, each with up to 200,000 tokens of context**. The release published here is **build-6**, our current stable release.
+This repository holds the working version of our inference engine for **Qwen3.8-Flash-Next**, a large mixture-of-experts language model, running on **four NVIDIA RTX 3090 cards** (Ampere generation, 24 GB each) split as **TP2 × PP2**: two pipeline stages of 24 layers each, and each stage a tensor-parallel pair of GPUs. A **fifth RTX 3090** runs the vision encoder for images. The engine is an **overlay on vLLM**: it keeps the stock vLLM container image and mounts its own Python modules and two small CUDA helpers over it. It serves up to **8 agent sessions at once, each with up to 200,000 tokens of context**. The release published here is **SB2 (`combo-sb2-g2k1-1`)**, superseding build-6.
 
 **Quantization.** The checkpoint is `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound`: 4-bit integer weights made with AutoRound 0.15.0 (group size 128, symmetric, GPTQ packing), with the embeddings and a set of sensitive projections (2,340 per-layer overrides, e.g. the hyper-connections and the linear-attention `in_proj_a`/`in_proj_b`) kept in 16-bit. Activations run in BF16 (`--dtype bfloat16`) and the KV cache is BF16 (`--kv-cache-dtype auto`). The expert layers run on vLLM's Marlin INT4 kernels.
 

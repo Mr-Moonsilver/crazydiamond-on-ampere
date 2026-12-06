@@ -82,6 +82,13 @@ if [[ -d $OVERLAY/e3 ]]; then
   s5+=(-v "$OVERLAY/e3_sources/mm_encoder.py:/usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/mm/encoder_runner.py:ro")
   grep -q "  e3_sources/anthropic_serving.py$" "$OVERLAY/SHA256SUMS" || { echo "Anthropic bridge not checksummed" >&2; exit 2; }
   s5+=(-v "$OVERLAY/e3_sources/anthropic_serving.py:/usr/local/lib/python3.12/dist-packages/vllm/entrypoints/anthropic/serving.py:ro")
+  # D3 (seam_launcher.py): MTP-1 image-file replacements; each installs only under --speculative-config
+  grep -q "  d3/platforms_interface.py$" "$OVERLAY/SHA256SUMS" || { echo "D3 mount not checksummed: d3/platforms_interface.py" >&2; exit 2; }
+  s5+=(-v "$OVERLAY/d3/platforms_interface.py:/usr/local/lib/python3.12/dist-packages/vllm/platforms/interface.py:ro")
+  grep -q "  d3/mtp.py$" "$OVERLAY/SHA256SUMS" || { echo "D3 mount not checksummed: d3/mtp.py" >&2; exit 2; }
+  s5+=(-v "$OVERLAY/d3/mtp.py:/usr/local/lib/python3.12/dist-packages/vllm/models/qwen4_exp/nvidia/mtp.py:ro")
+  grep -q "  d3/speculator.py$" "$OVERLAY/SHA256SUMS" || { echo "D3 mount not checksummed: d3/speculator.py" >&2; exit 2; }
+  s5+=(-v "$OVERLAY/d3/speculator.py:/usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/spec_decode/speculator.py:ro")
 fi
 # VISION=1: image input (no --language-model-only), $VISION_ARGS appended, first-stage-only tower if the overlay has
 # vision/model.py (checksummed in vision/SHA256SUMS).

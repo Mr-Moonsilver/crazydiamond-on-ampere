@@ -725,6 +725,9 @@ class ChunkAdmission:
     state_epoch: int = 0
     native_end: int = 0     # coverage-soak-fix: wire_v1 AdmissionRecord.native_end; 0 is prompt_end - 1
     mm: object = None
+    draft_lookahead: int = -1   # D3 P8: wire_v1 AdmissionRecord.draft_lookahead (tokens[chunk_end] under spec)
+    g2_checkpoint: int = 0      # G2: wire_v1 AdmissionRecord.g2_checkpoint (u inside a fold chunk; 0 without)
+    g2_blocks: tuple = ()       # G2: the checkpoint block per KV group (0 for a group without one)
 
     def __post_init__(self):
         if type(self.transaction) is not TransactionId:
@@ -747,6 +750,8 @@ class ChunkAdmission:
         _ints('input_ids', self.input_ids)
         if len(self.input_ids) != self.num_tokens:
             raise LaneChunkError('input_ids length differs from the chunk')
+        if type(self.draft_lookahead) is not int or self.draft_lookahead < -1:
+            raise LaneChunkError('draft_lookahead must be -1 or a token id')
         _ints('ngram_context', self.ngram_context, allow_empty=True)
         if type(self.block_tables) is not tuple or not self.block_tables:
             raise LaneChunkError('block_tables must be a non-empty tuple of per-group rows')
@@ -758,6 +763,16 @@ class ChunkAdmission:
         for pair in self.cow_pairs:
             if type(pair) is not tuple or len(pair) != 2 or any(type(v) is not int or v < 0 for v in pair):
                 raise LaneChunkError('cow_pairs must hold (src, dst) int pairs')
+        if type(self.g2_checkpoint) is not int or type(self.g2_blocks) is not tuple:
+            raise LaneChunkError('g2 checkpoint must be an int and its blocks a tuple')
+        if self.g2_checkpoint:
+            if not (self.chunk_start + G2_MIN_SEGMENT <= self.g2_checkpoint <= self.chunk_end - G2_MIN_SEGMENT
+                    and self.chunk_end == self.native_end):
+                raise LaneChunkError('g2 checkpoint must lie inside a terminal chunk')
+            if len(self.g2_blocks) != len(self.block_tables) or any(type(b) is not int or b < 0 for b in self.g2_blocks):
+                raise LaneChunkError('g2 checkpoint needs one block entry per KV group')
+        elif self.g2_blocks:
+            raise LaneChunkError('g2 blocks without a checkpoint')
 
     @property
     def request_uid(self):
@@ -1085,6 +1100,121 @@ class LaneRequest:
 
 # --- the chunk ---------------------------------------------------------------------------
 
+# G2 (25 Nov 2026, FLASH_S5_G2_TAIL_FOLD, default 0, K0 only; scheduler_hooks.G2_TAIL_FOLD_ENV). A fold chunk holds the
+# prompt's last hash boundary u inside it (ChunkAdmission.g2_checkpoint). Every align-mode Mamba-group state layer on this
+# worker (GDN _forward_core, PLE _short_conv) runs it in two launches split at u, each through the unchanged stock method
+# with its own prefill metadata from this chunk's private builders; between them the layer's whole state block (the
+# chunk's aligned slot D) is copied into the admission's checkpoint block K, which the scheduler registers at commit as
+# the prefix entry at u. For those layers this is today's two pieces (one ending at u, one starting at u) inside one chunk;
+# QSA, MoE and the projections run once over the chunk. Off: nothing is installed, and a G2 admission is refused.
+G2_ENV = 'FLASH_S5_G2_TAIL_FOLD'
+G2_MIN_SEGMENT = 2      # scheduler_hooks.G2_MIN_SEGMENT: each launch stays a prefill (a 1-row launch classifies as a decode)
+G2_STATS = dict(installs=0, layers=0, plans=0, launches=0, copies=0, mismatches=0)
+
+
+def g2_enabled(env=None):
+    import os
+    value = (os.environ if env is None else env).get(G2_ENV, '0')
+    if value not in ('0', '1'):
+        raise LaneChunkError('invalid boolean setting: ' + G2_ENV)
+    return value == '1'
+
+
+class G2Plan:
+    """One fold chunk's two launches: ``split`` rows before u of ``rows``; per state layer (meta_a, meta_b, slot, block)."""
+    __slots__ = ('split', 'rows', 'layers', 'ran')
+
+    def __init__(self, split, rows, layers):
+        self.split, self.rows, self.layers, self.ran = split, rows, layers, set()
+
+    def run(self, layer, context, launch):
+        """``launch(lo, hi)``: the layer's stock state launch on rows [lo, hi), under the metadata set here."""
+        name = layer.prefix
+        entry = self.layers.get(name)
+        if entry is None:
+            raise LaneChunkError('g2 plan has no entry for state layer ' + str(name))
+        if name in self.ran:
+            raise LaneChunkError('g2 state layer ran twice in one chunk: ' + str(name))
+        meta_a, meta_b, slot, block = entry
+        table = context.attn_metadata
+        whole = table[name]
+        if getattr(whole, 'num_actual_tokens', None) != self.rows:
+            raise LaneChunkError('g2 chunk metadata does not describe the fold chunk')
+        try:
+            table[name] = meta_a
+            launch(0, self.split)
+            for state in layer.kv_cache:
+                state[block].copy_(state[slot])
+            table[name] = meta_b
+            launch(self.split, self.rows)
+        finally:
+            table[name] = whole
+        self.ran.add(name)
+        G2_STATS['launches'] += 2
+        G2_STATS['copies'] += len(layer.kv_cache)
+
+
+def _g2_gdn(layer, original, current):
+    def core(mixed_qkv, b, a, core_attn_out):
+        context = current()
+        plan = getattr(context, 'flash_g2', None)
+        if plan is None:
+            return original(mixed_qkv, b, a, core_attn_out)
+        plan.run(layer, context, lambda lo, hi: original(mixed_qkv[lo:hi], b[lo:hi], a[lo:hi], core_attn_out[lo:hi]))
+    return core
+
+
+def _g2_ple(layer, original, current):
+    def short_conv(inputs, residual):
+        context = current()
+        plan = getattr(context, 'flash_g2', None)
+        if plan is None:
+            return original(inputs, residual)
+        plan.run(layer, context, lambda lo, hi: original(inputs[lo:hi], residual[lo:hi]))
+    return short_conv
+
+
+def g2_install_layers(runner, align, current=None):
+    """Wrap the state launch of every state layer of this worker's align-mode Mamba groups, once per layer object.
+
+    Returns {group id: layer names on this worker}. Refuses a state layer that is neither GDN (``_forward_core``) nor
+    PLE (``_short_conv``). The wrapper passes straight through unless the current forward context carries a G2 plan,
+    which only a fold chunk's private lane context does.
+    """
+    if not getattr(align, 'enabled', False):
+        raise LaneChunkError(G2_ENV + '=1 needs the Mamba align mode')
+    if current is None:
+        from vllm.forward_context import get_forward_context as current
+    context = runner.vllm_config.compilation_config.static_forward_context
+    groups = runner.kv_cache_config.kv_cache_groups
+    installed = {}
+    for gid in align.group_ids:
+        names = []
+        for name in groups[gid].layer_names:
+            layer = context.get(name)
+            if layer is None:
+                continue
+            if getattr(layer, 'prefix', None) != name:
+                raise LaneChunkError('g2: state layer prefix differs from its forward-context name')
+            if not getattr(layer, '_flash_g2_wrapped', False):
+                kind = type(layer)
+                if callable(getattr(kind, '_short_conv', None)):
+                    layer._short_conv = _g2_ple(layer, layer._short_conv, current)
+                elif callable(getattr(kind, '_forward_core', None)):
+                    layer._forward_core = _g2_gdn(layer, layer._forward_core, current)
+                else:
+                    raise LaneChunkError('g2: state layer %s has no GDN or PLE state launch' % kind.__name__)
+                layer._flash_g2_wrapped = True
+                G2_STATS['layers'] += 1
+            names.append(name)
+        if names:
+            installed[gid] = tuple(names)
+    if not installed:
+        raise LaneChunkError('g2: no state layer on this worker')
+    G2_STATS['installs'] += 1
+    return installed
+
+
 class LaneAlign:
     """Lane-private Mamba align context over the lane tables (created once per worker)."""
 
@@ -1223,6 +1353,9 @@ class LaneChunk:
             self.input_ids = torch.tensor(list(admission.input_ids), dtype=torch.int32, device=device)
             if probe is not None:
                 probe()
+            # D3 P8: the draft rows' ids (row t reads token t + 1; the last row the admission's lookahead)
+            self.draft_input_ids = (None if admission.draft_lookahead < 0 else torch.tensor(
+                list(admission.input_ids[1:]) + [admission.draft_lookahead], dtype=torch.int32, device=device))
             self.positions = torch.arange(admission.chunk_start, admission.chunk_end, dtype=torch.int64,
                                           device=device)
             self.query_start_loc = torch.tensor([0, n], dtype=torch.int32, device=device)
@@ -1243,6 +1376,8 @@ class LaneChunk:
             self.input_ids = staging.tensor(list(admission.input_ids), torch.int32)
             if probe is not None:
                 probe()
+            self.draft_input_ids = (None if admission.draft_lookahead < 0 else staging.tensor(   # D3 P8
+                list(admission.input_ids[1:]) + [admission.draft_lookahead], torch.int32))
             self.positions = torch.arange(admission.chunk_start, admission.chunk_end, dtype=torch.int64,
                                           device=device)
             self.query_start_loc = staging.tensor([0, n], torch.int32)
@@ -1260,6 +1395,8 @@ class LaneChunk:
         self.attn_metadata = None
         self.forward_context = None
         self.batch = None
+        self.g2_layers = None       # G2: set by the factory; the plan is built with the metadata of a fold chunk
+        self.g2_plan = None
 
     def input_batch(self):
         n = self.admission.num_tokens
@@ -1332,7 +1469,66 @@ class LaneChunk:
             batch_descriptor=ports.BatchDescriptor(num_tokens=n, num_reqs=1, uniform=False),
             slot_mapping=ports.build_slot_mappings_by_layer(self.slot_mappings, runner.kv_cache_config),
             is_padding=self.is_padding)
+        if self.admission.g2_checkpoint:
+            self._g2_build()
         return self.attn_metadata
+
+    def _g2_build(self):
+        """G2: the fold chunk's two segment metadata sets (private builds over its state groups only) and its plan."""
+        admission, runner, ports, torch = self.admission, self.runner, self.ports, self.torch
+        installed = self.g2_layers
+        if not installed:
+            raise LaneChunkError('g2 admission on a worker without ' + G2_ENV + '=1')
+        n = admission.num_tokens
+        split = admission.g2_checkpoint - admission.chunk_start
+        if not G2_MIN_SEGMENT <= split <= n - G2_MIN_SEGMENT or admission.chunk_end != admission.native_end:
+            raise LaneChunkError('g2 checkpoint outside the fold chunk')
+        staging = self._staging
+
+        def device(values, dtype):
+            return (torch.tensor(values, dtype=dtype, device=runner.device) if staging is None
+                    else staging.tensor(values, dtype))
+        only = [row if installed.get(gid) else [] for gid, row in enumerate(self.attn_groups)]
+        slots = self.slot_mappings
+        segments = []
+        for lo, hi in ((0, split), (split, n)):
+            rows, seq = hi - lo, admission.chunk_start + hi
+            mamba = ports.MambaHybridAttnMetadata(is_prefilling=torch.ones((1,), dtype=torch.bool),
+                                                  num_accepted_tokens=None, num_decode_draft_tokens_cpu=None)
+            segments.append(ports.build_attn_metadata(
+                attn_groups=only, num_reqs=1, num_tokens=rows,
+                query_start_loc_gpu=device([0, rows], torch.int32),
+                query_start_loc_cpu=torch.tensor([0, rows], dtype=torch.int32, device='cpu'),
+                max_query_len=rows, seq_lens=device([seq], torch.int32), max_seq_len=seq,
+                block_tables=self.block_tables,
+                slot_mappings=(slots[:, lo:hi] if getattr(slots, 'dim', None) is not None and slots.dim() == 2 else slots),
+                kv_cache_config=runner.kv_cache_config,
+                seq_lens_cpu_upper_bound=torch.tensor([seq], dtype=torch.int32, device='cpu'),
+                dcp_local_seq_lens=None, positions=self.positions[lo:hi], model_specific_attn_metadata=mamba,
+                for_cudagraph_capture=False, rswa_prefix_lens=None))
+        size = self.align.block_size
+        layers = {}
+        for gid, names in installed.items():
+            if self.tables.blocks_per_kv_block[gid] != 1:
+                raise LaneChunkError('g2 state group with split kernel blocks')
+            row = admission.block_tables[gid]
+            index = (admission.chunk_end - 1) // size
+            slot = row[index] if index < len(row) else 0
+            block = admission.g2_blocks[gid]
+            if slot <= 0 or block <= 0 or block == slot:
+                raise LaneChunkError('g2 needs the chunk slot and a fresh checkpoint block per state group')
+            for name in names:
+                meta_a, meta_b = segments[0].get(name), segments[1].get(name)
+                for meta, rows in ((meta_a, split), (meta_b, n - split)):
+                    if (meta is None or getattr(meta, 'num_actual_tokens', None) != rows
+                            or getattr(meta, 'num_prefills', None) != 1 or getattr(meta, 'num_decodes', None) != 0):
+                        raise LaneChunkError('g2 segment metadata is not one prefill of its rows: ' + name)
+                layers[name] = (meta_a, meta_b, slot, block)
+        plan = G2Plan(split, n, layers)
+        setattr(self.forward_context, 'flash_g2', plan)
+        self.g2_plan = plan
+        G2_STATS['plans'] += 1
+        return plan
 
     @contextmanager
     def forward_scope(self):
@@ -1342,11 +1538,18 @@ class LaneChunk:
             yield self.forward_context
 
     def lane_inputs(self):
-        return dict(positions=self.positions, input_ids=self.input_ids,
-                    query_start_loc=self.query_start_loc, ngram_context=self.ngram_context)
+        inputs = dict(positions=self.positions, input_ids=self.input_ids,
+                      query_start_loc=self.query_start_loc, ngram_context=self.ngram_context)
+        if getattr(self, 'draft_input_ids', None) is not None:
+            inputs['draft_input_ids'] = self.draft_input_ids     # D3 P8: LaneForward's draft store
+        return inputs
 
     def finish_state(self):
         """Advance the request's computed count/align position after the chunk's writers."""
+        plan = self.g2_plan
+        if plan is not None and plan.ran != set(plan.layers):
+            G2_STATS['mismatches'] += 1
+            raise LaneChunkError('g2 fold ran %d of %d state layers' % (len(plan.ran), len(plan.layers)))
         return self.align.postprocess(self)
 
 
@@ -1369,6 +1572,8 @@ class LaneChunkFactory:
         self.torch = torch_module
         self.tables = LaneTables(runner, torch_module=torch_module)
         self.align = LaneAlign(runner, self.ports, self.tables, torch_module=torch_module)
+        # G2: the two-launch state layers, installed once per worker with the flag; None off (a G2 admission is refused)
+        self.g2_layers = g2_install_layers(runner, self.align) if g2_enabled() else None
         self.request = LaneRequest(runner, self.ports, torch_module=torch_module)
         (self.native_attn_groups, self.native_builder_bytes,
          self.native_builder_tensor_count, self.native_builder_fields) = (
@@ -1404,6 +1609,7 @@ class LaneChunkFactory:
             chunk = LaneChunk(self.runner, self.ports, self.tables, self.align, admission, req_index,
                               torch_module=self.torch, attn_groups=self.builder_sets[index], staging=staging, probe=probe)
         chunk.builder_set = index
+        chunk.g2_layers = getattr(self, 'g2_layers', None)
         return chunk
 
     def _refuse_ahead(self, reason):

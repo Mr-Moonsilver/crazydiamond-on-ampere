@@ -4,7 +4,7 @@
   },
   "generated_source_shas": {
     "activity_accounting": "3390bd7ace83abae039d7371947d79148899ae772a8ed75c6691b59aa5e9ffb3",
-    "admission_metadata": "ca6da7184c09c48e24601943d912f70c3c8d751ddecbadf50ba55d959de232e6",
+    "admission_metadata": "cc66a1cbf13132cb624213fe4761d5c95f0755f56851f075d8110557bb665cdb",
     "async_handoff": "0bf965d34f09cc3ea68de57195922c34409783b21c7893fae7882e5978e4f452",
     "attn_meta_batch": "5cc717a2e0c2fc48520dc5c0348268b51f7c81b57e223f0d151b93061717b36e",
     "attn_meta_select": "5e245383e45247d38b1fe0b720441721e3c52edb4f63387fe8bdf812eec4140e",
@@ -66,7 +66,7 @@
     "s5_startup": "fd13d13e91fbcc6f3ec99691ff559fd7f524b7f1d81c143f4e1ea5bde030d9e6",
     "scheduler_hooks": "0d9b21e7380243b7bf4ca5c3eafdd950807a4255ff9df16139db8cecb961eb81",
     "small_piece_batch": "3e2e24995c156db639c6be447274de9bc7374b9a8afdb2349781d695a6a5f9dd",
-    "sparse_history_dma": "fd758a38890ed98d91cb74fe6d9d544e3d63b304c28a663372e7f0edc5c21cac",
+    "sparse_history_dma": "060e728aa519f88fdc39a43218dd553c3dd8d18be8b5758f5d9a9657a52777c2",
     "split_bank": "5747b4e32d31078c0073d51f8d86f263ba6434419846d5a44919160e46ef892c",
     "stage_overlap": "d4f0eb8ad0b328e2fe34a1c8434d32a13a75e3be4266f14e353d2d899b6191f3",
     "stage_progress": "e60e2ce20b0929ffb654dad6587be2ec6de57cf9c044d8ddc71022411b3d6d87",

@@ -1217,6 +1217,8 @@ class ParkedPrefill:
         self.capture = None
         # Scheduler-owned proof over the real allocator objects admitted here.
         self.source_hold = None
+        # G2: a fold piece's checkpoint (u, block ids per KV group, block objects per Mamba group) until commit or cancel.
+        self.g2 = None
 
     @property
     def request_id(self):
@@ -1286,8 +1288,73 @@ APPEND_NO_BLOCK_STOP_MAX_NEW = 8192
 APPEND_PIECES_TURN_LIMIT = 4096         # turn starts kept (one per request in flight; LRU past this)
 APPEND_PIECES_LOG_LIMIT = 4096          # 'flash-s5 append-pieces-fallback' lines per engine, then counted only
 APPEND_PIECES_HIST_MAX = 16             # pieces-per-append histogram: 1..15, then '16+'
+# MTP cold chunk rows (kernels-2, 25 Nov 2026): FLASH_S5_COLD_NO_BLOCK_STOP, default 0, needs Lever A on.  A cold turn
+# (started at 0) runs its native pieces through Mamba block boundaries as Lever A runs an append's, with no row bound;
+# every other stock stop stays, and commit withholds each crossed block's stale state.  Off: Lever A's text, unchanged.
+COLD_NO_BLOCK_STOP_ENV = 'FLASH_S5_COLD_NO_BLOCK_STOP'
 APPEND_YIELD_ENV = ('FLASH_S5_APPEND_YIELD_MAX_NEW', 'FLASH_S5_APPEND_YIELD_PER_BULK',
                     'FLASH_S5_APPEND_YIELD_HANDBACK_STEPS', 'FLASH_S5_APPEND_YIELD_REENTRY_RETRIES')
+# G2 (25 Nov 2026, READING-b2g2-ceiling-20261125 §3; lead 03:1x CET): FLASH_S5_G2_TAIL_FOLD=1, default 0, K0 only.
+# The piece stock's split stops at the prompt's last hash boundary u (its tail stop) runs on to the native end n - 1 when
+# that fits the piece's limit (_g2_fold_size). Under G2 the native end is n - 1 for every r = n % unit >= 3, so the r-row
+# stock geometry tail and the separate partial-unit piece [u, n - 1) both become part of one native piece; r <= 2 keeps
+# today's turn. The state at u is still saved: admission allocates one checkpoint block K per align-mode Mamba group, the
+# lane runs each state layer in two launches split at u and copies the state between them into K, and commit registers K
+# as the partial prefix entry at u (block_pool.cache_partial_block, as stock's MambaManager._cache_partial_tail_block
+# registers its running block), then frees it to the evictable cache. Attention registers its own partial tail at u in
+# cache_blocks(n - 1), unchanged. Off: no path below is read.
+G2_TAIL_FOLD_ENV = 'FLASH_S5_G2_TAIL_FOLD'
+G2_MIN_SEGMENT = 2          # rows on each side of u: both launches stay prefills (a 1-row launch classifies as a decode)
+G2_FREE_MARGIN = 64         # free pool blocks beyond the checkpoint blocks before a fold piece is admitted
+G2_LOG_LIMIT = 4096         # 'flash-s5 g2-fold' lines per engine, then counted only
+
+
+def g2_state_groups(manager):
+    """The align-mode Mamba groups of the stock KV manager (each gets one checkpoint block per fold piece)."""
+    groups = getattr(getattr(manager, 'coordinator', None), 'single_type_managers', None) or ()
+    return tuple(group for group in groups if getattr(group, 'mamba_cache_mode', None) == 'align')
+
+
+def g2_install_refusal(scheduler):
+    """Why G2 cannot install on this scheduler, or None: K0 only, and the shape the fold and its checkpoint assume."""
+    if getattr(getattr(scheduler, 'vllm_config', None), 'speculative_config', None) is not None:
+        return 'speculative-config'
+    if getattr(scheduler, 'connector', None) is not None:
+        return 'kv-connector'
+    unit = getattr(scheduler, 'hash_block_size', None)
+    block = getattr(getattr(scheduler, 'cache_config', None), 'block_size', None)
+    if type(unit) is not int or type(block) is not int or unit < 1 or block <= unit or block % unit:
+        return 'unit-shape'
+    if getattr(scheduler, 'mamba_partial_cache_hit', False) is not True:
+        return 'no-partial-cache-hit'
+    if getattr(scheduler, 'use_eagle_block_drop', False) or getattr(scheduler, 'mamba_has_prefill_checkpoint_blocks', False):
+        return 'eagle-or-prefill-checkpoints'
+    groups = g2_state_groups(getattr(scheduler, 'kv_cache_manager', None))
+    if not groups:
+        return 'no-align-mamba-groups'
+    for group in groups:
+        pool = getattr(group, 'block_pool', None)
+        if (getattr(group, 'block_size', None) != block or type(getattr(group, 'kv_cache_group_id', None)) is not int
+                or not callable(getattr(pool, 'cache_partial_block', None))
+                or not callable(getattr(pool, 'get_new_blocks', None)) or not callable(getattr(pool, 'free_blocks', None))
+                or not hasattr(group, 'cached_blocks_this_step')):
+            return 'mamba-group-shape'
+    return None
+
+
+def g2_boundary(scheduler, request):
+    """G2: the prompt's last hash boundary u when a fold can hold it (u off the block grid, r = n - u >= 3), else 0."""
+    unit = getattr(scheduler, 'hash_block_size', None)
+    block = getattr(getattr(scheduler, 'cache_config', None), 'block_size', None)
+    n = getattr(request, 'num_prompt_tokens', None)
+    if (type(unit) is not int or unit < 1 or type(block) is not int or block <= unit or block % unit or type(n) is not int
+            or getattr(request, 'num_tokens', None) != n
+            or getattr(scheduler, 'mamba_partial_cache_hit', False) is not True
+            or getattr(scheduler, 'use_eagle_block_drop', False)
+            or getattr(scheduler, 'mamba_has_prefill_checkpoint_blocks', False)):
+        return 0
+    u = n // unit * unit
+    return u if u > 0 and u % block and n - 1 - u >= G2_MIN_SEGMENT else 0
 
 
 class AppendYieldConfig:
@@ -1373,6 +1440,13 @@ class _ShortTailPrefillRequest:
 
     def __setattr__(self, name, value):
         raise E3ContractError('short tail prefill request is read-only')
+
+
+# K0 4,048-row card (kernels-2, 25 Nov 2026): an image turn's native chunk carries at most this many rows, so its image
+# rows stay within native_mm.MAX_CHUNK_MM_ROWS (equal, checked by test_k0_chunk; the 16 MiB broadcast guard holds 2,048
+# rows of 5,120 B).  Applied in _aligned_split, which every native plan site calls; with FLASH_S5_CHUNK_TOKENS <= 2048
+# every limit is already within it.
+MM_CHUNK_ROWS = 2048
 
 
 def native_chunk_cap(chunk_tokens, budget):
@@ -1555,6 +1629,9 @@ class PrefillCoverage:
                         why = getattr(policy, 'stock_site', None)
                         site = why(request) if callable(why) else 'no-policy'
                     self._bounded(self._stock_site, uid, site)
+                w2r = getattr(scheduler, '_w2r', None)
+                if w2r is not None:
+                    w2r.finish(request, 'stock', 'geometry-tail' if site == 'handback' and uid in self._tail_rows else site)
                 if site == 'handback' and uid in self._tail_rows:
                     # lead, 6 Nov 06:25: a geometry-tail handback is native-served only as the r rows of the request's own native
                     # turn that ended at the last block boundary, once per turn; any row past them is 'handback-excess'.
@@ -1778,7 +1855,31 @@ class PrefillAdmissionController:
                                   extra_blocks_unpublished=0, bulk_pieces=0, cold_pieces=0, hist={}, fallbacks={}, log_lines=0,
                                   log_dropped=0, errors=0)
         self._append_turns = {}             # uid -> [num_tokens, turn start, pieces committed]; insertion order is LRU
+        # G2 (FLASH_S5_G2_TAIL_FOLD, default 0, K0 only): see G2_TAIL_FOLD_ENV. Off: no path reads g2_counts, and the
+        # status record has no g2_tail_fold block.
+        g2 = os.environ.get(G2_TAIL_FOLD_ENV, '0')
+        if g2 not in ('0', '1'):
+            raise E3ContractError(G2_TAIL_FOLD_ENV + ' must be 0 or 1')
+        self.g2_tail_fold = g2 == '1'
+        self.g2_counts = dict(folds=0, fold_rows=0, registered=0, register_none=0, register_errors=0, freed_cancel=0,
+                              freed_retire=0, tail_pieces=0, geometry_r2=0, refused_inside=0, refused_blocks=0,
+                              log_lines=0, log_dropped=0, errors=0)
+        if self.g2_tail_fold:
+            refusal = g2_install_refusal(scheduler)
+            if refusal is not None:
+                raise E3ContractError(G2_TAIL_FOLD_ENV + '=1 refused: ' + refusal)
+            self._g2_log('installed', groups=len(g2_state_groups(scheduler.kv_cache_manager)),
+                         unit=scheduler.hash_block_size, block=scheduler.cache_config.block_size,
+                         min_segment=G2_MIN_SEGMENT, free_margin=G2_FREE_MARGIN)
         self._append_fallback_seen = {}
+        cold = os.environ.get(COLD_NO_BLOCK_STOP_ENV, '0')
+        if cold not in ('0', '1'):
+            raise E3ContractError(COLD_NO_BLOCK_STOP_ENV + ' must be 0 or 1')
+        if cold == '1' and not self.append_no_block_stop:
+            raise E3ContractError(COLD_NO_BLOCK_STOP_ENV + '=1 needs ' + APPEND_NO_BLOCK_STOP_ENV + '=1')
+        self.cold_no_block_stop = cold == '1'
+        self.cold_pieces = dict(turns=0, pieces=0, fused_pieces=0, log_lines=0, log_dropped=0, errors=0)
+        self._cold_turns = {}               # uid -> [pieces committed, fused pieces]; insertion order is LRU
         self._yield_receipt_seen = {}
         self.yield_receipts = dict(written=0, duplicate=0, dropped=0, errors=0, limit=4096)
         self.residue_totals = dict(junction=0, lowered=0)
@@ -1856,6 +1957,8 @@ class PrefillAdmissionController:
 
     def _aligned_split(self, scheduler, request, num_new_tokens,
                        num_new_local_computed_tokens=0):
+        if num_new_tokens > MM_CHUNK_ROWS and getattr(request, 'has_encoder_inputs', False):
+            num_new_tokens = MM_CHUNK_ROWS      # K0 4,048-row card: an image turn's chunk stays within the MM row cap
         splitter = getattr(scheduler, '_mamba_block_aligned_split', None)
         if not callable(splitter):
             return num_new_tokens
@@ -1864,9 +1967,132 @@ class PrefillAdmissionController:
         if type(value) is not int or not 0 <= value <= num_new_tokens:
             raise E3ContractError('invalid aligned chunk size')
         if self.append_no_block_stop:       # append-pieces lever A (FLASH_S5_APPEND_NO_BLOCK_STOP); off: the line above
-            return self._append_block_fused(scheduler, splitter, request, num_new_tokens,
-                                            num_new_local_computed_tokens, value)
+            value = self._append_block_fused(scheduler, splitter, request, num_new_tokens,
+                                             num_new_local_computed_tokens, value)
+        if self.g2_tail_fold:               # G2: a piece stopped at the last hash boundary runs on to the native end
+            return self._g2_fold_size(scheduler, splitter, request, num_new_tokens, num_new_local_computed_tokens, value)
         return value
+
+    # -- G2: the tail fold ----------------------------------------------------------------------------------------------
+    def _g2_fold_size(self, scheduler, splitter, request, limit, local, size):
+        """G2: stock's piece ``size`` that stopped at the prompt's last hash boundary u runs on to the native end n - 1
+        when that fits ``limit``, keeps G2_MIN_SEGMENT rows on each side of u, and stock's own split from u has no other
+        stop before n - 1 (a shared-prefix junction). Else stock's size. Pure: the admission, the staged plan search, the
+        successor's and the yield's plans all read this split, so they agree."""
+        try:
+            u = g2_boundary(scheduler, request)
+            if not u:
+                return size
+            position = request.num_computed_tokens + local
+            last = request.num_prompt_tokens - 1
+            if position + size != u or size < G2_MIN_SEGMENT or last - position > limit:
+                return size
+            more = splitter(_ProjectedPrefillRequest(request, u), last - u)
+            if more != last - u:
+                return size
+            return last - position
+        except Exception:
+            self.g2_counts['errors'] += 1
+            return size
+
+    def _g2_checkpoint(self, scheduler, request, start, chunk_end, native_end):
+        """G2: the checkpoint u of a chunk about to be admitted; 0 for none, -1 to refuse it. Stock's split stops every
+        other chunk at u, so a chunk with u strictly inside is a fold piece and always gets its checkpoint."""
+        u = g2_boundary(scheduler, request)
+        if not u or not start < u < chunk_end:
+            return 0
+        if (chunk_end != native_end or native_end != request.num_prompt_tokens - 1
+                or u - start < G2_MIN_SEGMENT or chunk_end - u < G2_MIN_SEGMENT):
+            self.g2_counts['refused_inside'] += 1
+            self._g2_log('refused', why='inside', u=u, chunk=[start, chunk_end], prompt=request.num_prompt_tokens,
+                         native_end=native_end)
+            return -1
+        return u
+
+    def _g2_blocks_ready(self, manager):
+        pool = getattr(manager, 'block_pool', None)
+        free = getattr(pool, 'get_num_free_blocks', None)
+        return callable(free) and free() >= len(g2_state_groups(manager)) + G2_FREE_MARGIN
+
+    def _g2_allocate(self, manager, u, width):
+        """One fresh block per align-mode Mamba group, held (ref 1) by this chunk until commit or cancel."""
+        groups = g2_state_groups(manager)
+        blocks = manager.block_pool.get_new_blocks(len(groups))
+        ids, owned = [0] * width, {}
+        for group, block in zip(groups, blocks):
+            gid = group.kv_cache_group_id
+            if not 0 <= gid < width or gid in owned:
+                manager.block_pool.free_blocks(blocks)
+                raise E3ContractError('g2 checkpoint group outside the admission rows')
+            ids[gid], owned[gid] = block.block_id, block
+        return dict(u=u, ids=tuple(ids), blocks=owned)
+
+    def _g2_publish(self, parked):
+        """At commit, after cache_blocks: register each checkpoint block at u for its group, then free it (evictable)."""
+        g2, parked.g2 = parked.g2, None
+        request, transaction = parked.request, parked.transaction
+        groups = {group.kv_cache_group_id: group for group in g2_state_groups(self._scheduler.kv_cache_manager)}
+        counts = self.g2_counts
+        registered = none = 0
+        try:
+            for gid, block in sorted(g2['blocks'].items()):
+                group = groups[gid]
+                key = group.block_pool.cache_partial_block(request=request, block=block, num_tokens=g2['u'],
+                                                           kv_cache_group_id=gid, block_size=group.block_size)
+                if key is None:
+                    none += 1
+                    continue
+                group.cached_blocks_this_step.add(key)       # as stock: no same-step hit on a state written this step
+                demote = getattr(group, '_demote_consumed_tail', None)
+                if callable(demote):
+                    demote(request)
+                registered += 1
+        except Exception as error:
+            counts['register_errors'] += 1
+            self._g2_log('register-error', txn=transaction.txn_seq, error=type(error).__name__)
+        finally:
+            self._scheduler.kv_cache_manager.block_pool.free_blocks([g2['blocks'][gid] for gid in sorted(g2['blocks'])])
+        counts['folds'] += 1
+        counts['fold_rows'] += transaction.chunk_end - g2['u']
+        counts['register_none'] += none
+        if registered == len(g2['blocks']):
+            counts['registered'] += 1
+        self._g2_log('register', txn=transaction.txn_seq, u=g2['u'], chunk=[transaction.chunk_start, transaction.chunk_end],
+                     prompt=request.num_prompt_tokens, groups=registered, none=none,
+                     counts={k: v for k, v in counts.items() if not k.startswith('log_')})
+
+    def _g2_release(self, parked, key):
+        """A fold piece retired without publication: its checkpoint blocks go back unregistered."""
+        g2 = getattr(parked, 'g2', None)
+        if g2 is None:
+            return
+        parked.g2 = None
+        self._scheduler.kv_cache_manager.block_pool.free_blocks([g2['blocks'][gid] for gid in sorted(g2['blocks'])])
+        self.g2_counts[key] += 1
+        self._g2_log(key, txn=parked.transaction.txn_seq, u=g2['u'])
+
+    def _g2_note_terminal(self, request, admission):
+        """G2 counts per terminal commit: a terminal piece that starts at u (the fold did not fit), a kept r = 2 tail."""
+        if admission.g2_checkpoint:
+            return
+        u = g2_boundary(self._scheduler, request)
+        if u and admission.transaction.chunk_start == u:
+            self.g2_counts['tail_pieces'] += 1
+        elif admission.remaining_tokens == 2:
+            self.g2_counts['geometry_r2'] += 1
+
+    def _g2_log(self, event, **fields):
+        counts = self.g2_counts
+        if counts['log_lines'] >= G2_LOG_LIMIT:
+            counts['log_dropped'] += 1
+            return
+        try:
+            from .engine_driver import _progress_logger
+            _progress_logger().info('flash-s5 g2-fold %s', json.dumps(dict(fields, event=event, engine_epoch=self.engine_epoch),
+                                                                     sort_keys=True, separators=(',', ':')))
+            counts['log_lines'] += 1
+        except Exception:
+            counts['errors'] += 1
 
     # -- append-pieces lever A: no forced block stop on appends ------------------------------------------------------------
     def _append_turn_start(self, request, position, local):
@@ -1920,9 +2146,9 @@ class PrefillAdmissionController:
                 return size
             if start is None:
                 return self._append_kept(request, position, end, 'no-turn-start', size)
-            if start == 0:                     # a cold turn is not an append: stock's block stops, its block-0 state kept
+            if start == 0 and not self.cold_no_block_stop:   # a cold turn is not an append: stock's block stops, its block-0 state kept
                 return size
-            if prefill_end - start > APPEND_NO_BLOCK_STOP_MAX_NEW:
+            if start != 0 and prefill_end - start > APPEND_NO_BLOCK_STOP_MAX_NEW:   # cold switch on: no row bound for start 0
                 return size
             unit = getattr(scheduler, 'hash_block_size', None)
             if (type(unit) is not int or unit < 1 or block % unit or limit - size >= block
@@ -1932,6 +2158,8 @@ class PrefillAdmissionController:
                 return self._append_kept(request, position, end, 'shape', size)
             if end == request.num_prompt_tokens // unit * unit:
                 return self._append_kept(request, position, end, 'tail-boundary', size)
+            if start == 0 and end == (request.num_prompt_tokens - 1) // block * block:   # cold switch on only
+                return self._append_kept(request, position, end, 'replay-block', size)
             junction = getattr(request, 'shared_prefix_boundary', 0) or 0
             if type(junction) is not int or junction >= end:     # at or past the boundary: its stop or retention block
                 return self._append_kept(request, position, end, 'junction', size)
@@ -2001,6 +2229,8 @@ class PrefillAdmissionController:
             prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
             if entry is not None and entry[0] == request.num_tokens and entry[1] == 0:
                 counts['cold_pieces'] += 1     # a cold turn (start 0) of any length: not an append, never fused
+                if self.cold_no_block_stop:    # MTP cold chunk rows: fused only with its switch on
+                    self._cold_note(request, terminal, fused)
                 if terminal:
                     self._append_turns.pop(request.request_id, None)
                 return
@@ -2022,6 +2252,36 @@ class PrefillAdmissionController:
         except Exception:
             counts['errors'] += 1
 
+    def _cold_note(self, request, terminal, fused):
+        """MTP cold chunk rows, switch on: per cold piece committed, counts; at the turn's terminal piece one numbers-only
+        line (pieces, fused pieces, prompt tokens; no request id)."""
+        c = self.cold_pieces
+        try:
+            uid = request.request_id
+            row = self._cold_turns.get(uid)
+            if row is None:
+                while len(self._cold_turns) >= APPEND_PIECES_TURN_LIMIT:
+                    self._cold_turns.pop(next(iter(self._cold_turns)))
+                row = self._cold_turns[uid] = [0, 0]
+            row[0] += 1
+            row[1] += 1 if fused else 0
+            c['pieces'] += 1
+            c['fused_pieces'] += 1 if fused else 0
+            if not terminal:
+                return
+            self._cold_turns.pop(uid, None)
+            c['turns'] += 1
+            if c['log_lines'] >= APPEND_PIECES_LOG_LIMIT:
+                c['log_dropped'] += 1
+                return
+            line = dict(pieces=row[0], fused=row[1], prompt_tokens=getattr(request, 'num_prompt_tokens', None),
+                        observed_ns=time.monotonic_ns(), engine_epoch=self.engine_epoch)
+            from .engine_driver import _progress_logger
+            _progress_logger().info('flash-s5 cold-pieces %s', json.dumps(line, sort_keys=True, separators=(',', ':')))
+            c['log_lines'] += 1
+        except Exception:
+            c['errors'] += 1
+
     def _environment_refuses(self, scheduler, pause_state=_OWN_PAUSE):
         if getattr(scheduler, 'connector', None) is not None:
             return True
@@ -2030,7 +2290,10 @@ class PrefillAdmissionController:
             return True
         config = getattr(scheduler, 'vllm_config', None)
         if getattr(config, 'speculative_config', None) is not None:
-            return True
+            # D3 P5 (phaseb seam_p5_sched.py): only proven spec caps open the lane under spec
+            from .spec_caps import refuses
+            return (not getattr(getattr(scheduler, '_flash_s5_driver', None), '_w2_released', False)
+                    or refuses(scheduler, probe=False))
         return False
 
     def _request_refuses(self, scheduler, request):
@@ -2176,6 +2439,8 @@ class PrefillAdmissionController:
         owner = self._stock_hold_owner(scheduler)
         if owner is None:
             return
+        if getattr(scheduler, '_w2r', None) is not None:
+            scheduler._w2r.hold(request, owner.auto_arm, 'split/' + kind)
         self.split_stock_deferrals += 1
         self.split_stock_deferrals_by_kind[kind] += 1
         if self.parked is not None or owner.tx is not None or owner.retained_request() is not None:
@@ -2501,12 +2766,12 @@ class PrefillAdmissionController:
         except Exception:
             self.yield_receipts['errors'] += 1
 
-    def _append_yield_gate(self, scheduler, decode_counts, pause_state=_OWN_PAUSE):
-        """The rules on the engine, before any request is read."""
+    def _append_yield_gate(self, scheduler, decode_counts, pause_state=_OWN_PAUSE, extra=0):
+        """The rules on the engine, before any request is read. ``extra``: B1's kept row stock has not scheduled yet."""
         config = self.append_yield
         if config is None or not config.enabled:
             return False
-        running = len(getattr(scheduler, 'running', ()))
+        running = len(getattr(scheduler, 'running', ())) + extra
         # The append's slot plus the slot auto-arm keeps for the bulk (its re-entry
         # cohort is at most max_num_running_reqs - 1, as at selection).
         if running + 2 > getattr(scheduler, 'max_num_running_reqs', 1):
@@ -2521,16 +2786,16 @@ class PrefillAdmissionController:
             return False
         return True
 
-    def append_yield_still_held(self, scheduler, request, decode_counts=None, pause_state=_OWN_PAUSE):
+    def append_yield_still_held(self, scheduler, request, decode_counts=None, pause_state=_OWN_PAUSE, extra=0):
         """The drain's re-check: the selected request is still takeable.  No lookup; the admission does its own.
 
         ``pause_state``: only the fixed window begin (FLASH_S5_YIELD_WINDOW_FIX) passes one, the pause auto-arm restores
         right after its own PAUSED_ALL bracket; every other caller reads the scheduler's own.
         """
-        return (self._append_yield_gate(scheduler, decode_counts, pause_state)
+        return (self._append_yield_gate(scheduler, decode_counts, pause_state, extra)
                 and self._append_yield_eligible(scheduler, request, getattr(scheduler, 'requests', None)))
 
-    def append_yield_candidate(self, scheduler, bulk, decode_counts=None, exclude=(), seen=None):
+    def append_yield_candidate(self, scheduler, bulk, decode_counts=None, exclude=(), seen=None, extra=0):
         """The first held request (FCFS) that may run natively between two bulk chunks.
 
         The same refusals as auto-arm's plan (native_auto_arm._plan) except the
@@ -2543,7 +2808,7 @@ class PrefillAdmissionController:
         ids already refused for this bulk.  ``seen`` (a set the caller keeps): request ids
         looked up already, skipped and added to.  Read-only: a lookup, never an allocation.
         """
-        if not self._append_yield_gate(scheduler, decode_counts):
+        if not self._append_yield_gate(scheduler, decode_counts, extra=extra):
             return None
         config = self.append_yield
         requests = getattr(scheduler, 'requests', None)
@@ -2569,7 +2834,10 @@ class PrefillAdmissionController:
         hold = self.native_hold_s
         if self.native_residue != 1 or type(hold) not in (int, float) or hold <= 0 or self.minimum_stage_rows <= 1:
             return 0
-        return geometry_tail_rows(scheduler, request, self.minimum_stage_rows)
+        rows = geometry_tail_rows(scheduler, request, self.minimum_stage_rows)
+        if rows and getattr(self, 'g2_tail_fold', False) and g2_boundary(scheduler, request):
+            return 0            # G2: the last native piece runs to n - 1 and holds u (a kept r = 2 tail has no boundary)
+        return rows
 
     def native_end(self, scheduler, request):
         """The last position a native turn computes to: the last block boundary on a geometry tail, else the prompt's last row."""
@@ -2611,6 +2879,8 @@ class PrefillAdmissionController:
         earlier.  Under one unit of prompt there is nothing to move back to; the plan refuses it as before.
         """
         prompt_end = request.num_tokens
+        if getattr(self, 'g2_tail_fold', False):
+            return request              # G2: no moved stop; the fold keeps the boundary and its checkpoint
         geometry = getattr(self, 'geometry_tail', None)
         if (callable(geometry) and geometry(scheduler, request)) or not self._append_yield_short_tail(scheduler, prompt_end):
             return request              # coverage-soak-fix: a geometry tail ends native at the block boundary, no moved stop
@@ -2752,6 +3022,8 @@ class PrefillAdmissionController:
             a = self.append_pieces
             result['append_pieces'] = dict(a, hist=dict(a['hist']), fallbacks=dict(a['fallbacks']),
                                            max_new=APPEND_NO_BLOCK_STOP_MAX_NEW)
+        if self.cold_no_block_stop:             # MTP cold chunk rows: present only with its switch on
+            result['cold_pieces'] = dict(self.cold_pieces)
         if self.yield_window:                   # yield-rules Y2: present only with the flag on
             w = self.yield_window_counts
             result.setdefault('queue_policy', {})['yield_window'] = dict(
@@ -2760,6 +3032,8 @@ class PrefillAdmissionController:
                 gap_by_path={k: dict(v) for k, v in w['gap_by_path'].items()})
         if self.yield_window_fix:               # the window-begin fix: present only with its flag on
             result.setdefault('queue_policy', {})['yield_window_fix'] = dict(self.yield_window_fix_counts)
+        if self.g2_tail_fold:                   # G2: present only with the flag on
+            result['g2_tail_fold'] = dict(self.g2_counts, min_segment=G2_MIN_SEGMENT, free_margin=G2_FREE_MARGIN)
         return result
 
     def _next_transaction(self, request, start, chunk_end):
@@ -2856,6 +3130,9 @@ class PrefillAdmissionController:
             queue, request = found
         if policy is not None and policy.active and not policy.permits(request):
             return None
+        return self._admit_selected(scheduler, owner, queue, request, retained)
+
+    def _admit_selected(self, scheduler, owner, queue, request, retained, predecessor=None):
         if self._request_refuses(scheduler, request):
             return self._refuse(request, 'request-refused')
         manager = scheduler.kv_cache_manager
@@ -2900,6 +3177,8 @@ class PrefillAdmissionController:
                 new_computed_blocks, num_new_computed, _ = (
                     manager.get_computed_blocks(request))
             start = turn_history = num_new_computed
+            if predecessor is not None and not self._b2_prefix_stable(scheduler, predecessor, request, start):
+                return None
             if native_end - start <= 0:
                 # Everything except the final token is cached: stock handback,
                 # which only the FULL route can run.  Typed (native39).
@@ -2959,6 +3238,10 @@ class PrefillAdmissionController:
             return self._refuse(request, 'no-aligned-chunk', prompt_tokens=prompt_end,
                                 start=start, cap=cap)
         chunk_end = start + num_new
+        g2_u = self._g2_checkpoint(scheduler, request, start, chunk_end, native_end) if self.g2_tail_fold else 0
+        if g2_u < 0:
+            return self._refuse(request, 'g2-boundary-inside', prompt_tokens=prompt_end, start=start,
+                                chunk_tokens=num_new)
 
         tokens = getattr(request, 'all_token_ids', None)
         if tokens is None:
@@ -2970,9 +3253,19 @@ class PrefillAdmissionController:
             return self._refuse(request, 'token-ids-invalid')
         mm_plan = None
         if getattr(request, 'has_encoder_inputs', False):
+            if getattr(getattr(scheduler, 'vllm_config', None), 'speculative_config', None) is not None:
+                # D3 P8: the draft's +1 image window is not built on the lane yet; stock drafts image prompts
+                return self._refuse(request, 'draft-mm', prompt_tokens=prompt_end, start=start)
             from .native_mm import request_plan
             mm_plan = request_plan(request)
 
+        if g2_u and not self._g2_blocks_ready(manager):
+            # G2: no room for the checkpoint blocks now; the request waits as on an allocation failure
+            self.g2_counts['refused_blocks'] += 1
+            self.alloc_failures += 1
+            self._g2_log('refused', why='blocks', u=g2_u, chunk=[start, chunk_end], prompt=prompt_end)
+            return self._refuse(request, 'allocation-failed', counted=False, prompt_tokens=prompt_end,
+                                start=start, chunk_tokens=num_new, g2_checkpoint=g2_u)
         # A source-backed provider scopes the global manager queues around
         # exactly this allocation; a legacy callable keeps the old contract.
         scoped = (callable(getattr(metadata, 'begin', None))
@@ -3035,6 +3328,15 @@ class PrefillAdmissionController:
                 raise E3ContractError('admission metadata is incomplete')
             mm_fields = ({} if mm_plan is None else
                          {'mm': mm_plan.chunk(transaction, self._next_state_epoch)})
+            if getattr(getattr(scheduler, 'vllm_config', None), 'speculative_config', None) is not None:
+                # D3 P8 (phaseb seam_p8_sched.py): the draft's last native row reads the next prompt token
+                mm_fields['draft_lookahead'] = int(tokens[chunk_end])
+            if g2_u:
+                # G2: the fold piece's checkpoint blocks, held by the parked chunk until commit or cancel
+                self.parked.g2 = self._g2_allocate(manager, g2_u, len(block_tables))
+                mm_fields.update(g2_checkpoint=g2_u, g2_blocks=self.parked.g2['ids'])
+                self._g2_log('admit', txn=transaction.txn_seq, u=g2_u, chunk=[start, chunk_end], prompt=prompt_end,
+                             groups=len(self.parked.g2['blocks']))
             record = _wire_admission()(
                 transaction=transaction, prompt_end=prompt_end,
                 state_epoch=self._next_state_epoch, committed_end=start,
@@ -3092,6 +3394,8 @@ class PrefillAdmissionController:
                        num_local_cached_tokens=num_new_computed, num_external_cached_tokens=0)
         if residue_site in ('junction', 'lowered') and start == num_new_computed:
             self.residue_totals[residue_site] += 1
+        if getattr(scheduler, '_w2r', None) is not None:
+            scheduler._w2r.finish(request, 'native')
         self.coverage.note_native_admit(scheduler, request, transaction, residue_site)
         if turn_history:
             self.coverage.note_append(turn_history)
@@ -3241,6 +3545,11 @@ class PrefillAdmissionController:
         # Delayed allocation skipped this call; publish exactly once now.
         manager.cache_blocks(parked.request, transaction.chunk_end)
         parked.cache_published = True
+        if self.g2_tail_fold:
+            if parked.g2 is not None:
+                self._g2_publish(parked)            # G2: the checkpoint at u, registered after stock's own publication
+            if admission.terminal:
+                self._g2_note_terminal(parked.request, admission)
         if strict:
             # The worker already returned the correlated copy proof and the
             # all-rank barrier; the strict release freed the pages once, so
@@ -3332,6 +3641,7 @@ class PrefillAdmissionController:
                 if hold is not None:
                     hold.note_all_rank_release(parked.worker_releases, self.ranks)
         self.frontier.cancel(transaction)
+        self._g2_release(parked, 'freed_cancel')        # G2: no-op without a checkpoint
         if parked.capture is not None:
             # No metadata record certifies GPU completion; cancellation reached
             # this point only through never_submitted or the full release barrier.
@@ -3487,6 +3797,8 @@ def defer_stock_prefix_hit(scheduler, computed_blocks, *, request=None):
     """
     guard = _guard(scheduler)
     if guard is not None and guard.defer_stock_prefix_hit(computed_blocks):
+        if getattr(scheduler, '_w2r', None) is not None:
+            scheduler._w2r.hold(request, scheduler._flash_s5_driver.auto_arm, 'leased-prefix-block')
         return True
     # Independent of the lease guard: the applied route decides the hold.
     if _defer_stock_while_split_armed(scheduler, 'fresh', request):
@@ -3503,6 +3815,8 @@ def _native_hold(scheduler, request):
         return False
     controller = getattr(scheduler, '_flash_s5_admission', None)
     if controller is not None:
+        if getattr(scheduler, '_w2r', None) is not None:
+            scheduler._w2r.hold(request, policy, 'native-policy')
         controller.native_hold_deferrals = getattr(controller, 'native_hold_deferrals', 0) + 1
     return True
 

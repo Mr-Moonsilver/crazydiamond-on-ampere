@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# [crazydiamond-on-ampere] MODIFIED vLLM FILE. Base: vLLM commit dc36fcce902a63eab06c1b93a5c4a5ee178a0c56,
-# [crazydiamond-on-ampere] upstream path vllm/v1/engine/core.py. Changed by the Flash-Next engine overlay (build-6).
-# [crazydiamond-on-ampere] Apache-2.0 like the original; see NOTICE and PROVENANCE.md in the repository root.
 import gc
 import os
 import queue

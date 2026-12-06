@@ -38,9 +38,9 @@ from .e3_types import (
     TransactionId,
 )
 
-# 200k prompt = 50 pages; six independent histories per rank on each worker.
-HISTORY_PAGES_AT_200K = 50
-HISTORY_BYTES_PER_RANK = HISTORIES_PER_RANK * HISTORY_PAGES_AT_200K * PAGE_BYTES  # 1_243_545_600
+# Target-model histories on the native prefill lane.
+HISTORY_PAGES_AT_200K = sum(BUCKETS_AT_200K)
+HISTORY_BYTES_PER_RANK = HISTORIES_PER_RANK * HISTORY_PAGES_AT_200K * PAGE_BYTES
 
 # Sized components from reviews/codex-20261025s-s5-engine-design.md section 7.
 HC_HIDDEN_BYTES = 1024 * 4 * 2560 * 2          # 20 MiB

@@ -173,6 +173,12 @@ class AdmissionRecord:
     sparse_active: bool = False
     native_end: int = 0
     mm: object = field(default=None, repr=False)
+    # D3 P8 (phaseb seam_p8_wire.py): under spec, tokens[chunk_end], the draft's last native row input; -1 without
+    draft_lookahead: int = field(default=-1, repr=False)
+    # G2 (FLASH_S5_G2_TAIL_FOLD): a fold piece's checkpoint u (0: none) and its checkpoint block per KV group (0 for a
+    # group without one; () without a checkpoint). The worker copies each state layer's state at u into its group's block.
+    g2_checkpoint: int = field(default=0, repr=False)
+    g2_blocks: tuple = field(default=(), repr=False)
 
     def __post_init__(self):
         transaction = self.transaction
@@ -192,6 +198,8 @@ class AdmissionRecord:
                 'admission must leave the last prompt token for handback')
         if transaction.chunk_end > self.native_end:
             raise E3ContractError('admission chunk ends past the native end')
+        if type(self.draft_lookahead) is not int or self.draft_lookahead < -1:
+            raise E3ContractError('draft_lookahead must be -1 or a token id')
         _int('state_epoch', self.state_epoch, 1)
         _int('committed_end', self.committed_end, 0)
         if self.committed_end != transaction.chunk_start:
@@ -234,6 +242,19 @@ class AdmissionRecord:
             if type(self.mm) is not MMChunk:
                 raise E3ContractError('MM admission needs its typed frozen chunk')
             self.mm.validate(transaction, self.state_epoch)
+        if type(self.g2_checkpoint) is not int or type(self.g2_blocks) is not tuple:
+            raise E3ContractError('g2 checkpoint must be an int and its blocks a tuple')
+        if self.g2_checkpoint:
+            if not transaction.chunk_start < self.g2_checkpoint < transaction.chunk_end == self.native_end:
+                raise E3ContractError('g2 checkpoint must lie inside a terminal chunk')
+            if (len(self.g2_blocks) != len(self.block_tables)
+                    or any(type(b) is not int or b < 0 for b in self.g2_blocks) or not any(self.g2_blocks)):
+                raise E3ContractError('g2 checkpoint needs one block entry per KV group')
+            live = [b for b in self.g2_blocks if b]
+            if len(set(live)) != len(live) or set(live) & set(self.flat_blocks()):
+                raise E3ContractError('g2 checkpoint blocks must be fresh and distinct')
+        elif self.g2_blocks:
+            raise E3ContractError('g2 blocks without a checkpoint')
 
     @property
     def chunk_tokens(self):

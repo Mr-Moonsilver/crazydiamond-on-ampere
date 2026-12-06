@@ -84,6 +84,13 @@ ANATOMY_METHODS = ('execute_model', 'sample_tokens')
 # wire tag: [sample_fast 0/1, anatomy code, engine transport sequence]
 TAG_NONE, TAG_RECORD, TAG_CLOSE = 0, 1, 2
 LOG_EVERY = 1024             # sampler steps (fast or stock) between periodic sample-fast lines (compose line, 13 Nov)
+# Whole-run anatomy (FLASH_S5_DECODE_ANATOMY_WHOLE=1 beside FLASH_S5_DECODE_ANATOMY=1; D3 W2 night card, 22 Nov):
+# clean windows on a fixed cadence over the whole run, leased or released, outside native progress only.
+WHOLE_ENV = 'FLASH_S5_DECODE_ANATOMY_WHOLE'
+WHOLE_WINDOW_S = 5.0
+WHOLE_GAP_S = 25.0
+WHOLE_BUDGET_S = 21600.0
+WHOLE_MAX_WINDOWS = 720
 REASONS = ('not_gated', 'not_flashinfer', 'no_top_k', 'rows', 'dtype', 'vocab', 'k_mixed', 'k_range', 'error')
 
 
@@ -93,6 +100,10 @@ def sample_fast_enabled(env=None):
 
 def anatomy_enabled(env=None):
     return (os.environ if env is None else env).get(ANATOMY_ENV, '0') == '1'
+
+
+def whole_enabled(env=None):
+    return (os.environ if env is None else env).get(WHOLE_ENV, '0') == '1'
 
 
 def installed(env=None):
@@ -106,9 +117,11 @@ def check_startup(env):
             raise RuntimeError('FLASH_S5_DECODE_ANATOMY=1 needs FLASH_S5_HANDLER_ANATOMY=1')
         if not env.get('FLASH_S5_NATIVE_PROGRESS'):
             raise RuntimeError('FLASH_S5_DECODE_ANATOMY=1 needs FLASH_S5_NATIVE_PROGRESS set')
-    for key in (SAMPLE_FAST_ENV, ANATOMY_ENV):
+    for key in (SAMPLE_FAST_ENV, ANATOMY_ENV, WHOLE_ENV):
         if env.get(key, '0') not in ('0', '1'):
             raise RuntimeError('%s must be 0 or 1' % key)
+    if whole_enabled(env) and not anatomy_enabled(env):
+        raise RuntimeError('FLASH_S5_DECODE_ANATOMY_WHOLE=1 needs FLASH_S5_DECODE_ANATOMY=1')
 
 
 def sample_random_owner(sampler):
@@ -134,8 +147,9 @@ class AnatomyWindow:
     """Engine-core clean window: opens when ``eligible``, bounded in count, length, total time and stamps."""
 
     def __init__(self, *, window_s=WINDOW_S, budget_s=WINDOW_BUDGET_S, max_windows=MAX_WINDOWS,
-                 max_stamps=MAX_STAMPS):
+                 max_stamps=MAX_STAMPS, gap_s=0.0):
         self.window_s, self.budget_ns = window_s, int(budget_s * 1e9)
+        self.gap_ns, self.last_close_ns = int(gap_s * 1e9), None     # whole-run cadence; 0 = the base behaviour
         self.max_windows, self.max_stamps = max_windows, max_stamps
         self.open_ns = None
         self.used_ns = 0
@@ -157,7 +171,8 @@ class AnatomyWindow:
                 self.counters['steps'] += 1
                 self._stamp(now_ns, stats)
                 return True
-        if eligible and self.open_ns is None and not self.close_pending and not self.exhausted():
+        if eligible and self.open_ns is None and not self.close_pending and not self.exhausted() and (
+                self.last_close_ns is None or now_ns - self.last_close_ns >= self.gap_ns):
             self.open_ns = now_ns
             self.windows += 1
             self.counters['windows'] += 1
@@ -175,6 +190,7 @@ class AnatomyWindow:
 
     def _close(self, now_ns, logger):
         self.used_ns += now_ns - self.open_ns
+        self.last_close_ns = now_ns
         self.close_pending = True       # the next eligible-method RPC carries the close tag (the workers flush)
         self.counters['closes'] += 1
         for line in self.lines(now_ns):
@@ -219,11 +235,15 @@ class EngineSide:
     def __init__(self, env=None, *, logger=None, clock=time.monotonic_ns):
         env = os.environ if env is None else env
         self.fast = sample_fast_enabled(env)
-        self.window = AnatomyWindow() if anatomy_enabled(env) else None
+        self.whole = anatomy_enabled(env) and whole_enabled(env)
+        self.window = ((AnatomyWindow(window_s=WHOLE_WINDOW_S, budget_s=WHOLE_BUDGET_S, max_windows=WHOLE_MAX_WINDOWS,
+                                      gap_s=WHOLE_GAP_S) if self.whole else AnatomyWindow())
+                       if anatomy_enabled(env) else None)
+        self.executor = None
         self.native_arm = False
         self.logger = logger
         self.clock = clock
-        self.counters = dict(steps=0, gate_changes=0, fast_tags=0, errors=0)
+        self.counters = dict(steps=0, gate_changes=0, fast_tags=0, errors=0, **(dict(whole_skips=0) if self.whole else {}))
 
     def step(self, engine):
         """before_step_with_batch_queue: the per-arm gate and the anatomy window. Never raises."""
@@ -236,11 +256,13 @@ class EngineSide:
                 self.native_arm = native
                 self.counters['gate_changes'] += 1
                 _log_line(self.logger, LINE_GATE, dict(schema=SCHEMA, native_arm=native, sample_fast=self.fast,
-                                                       anatomy=self.window is not None, counters=dict(self.counters)))
+                                                       anatomy=self.window is not None, counters=dict(self.counters),
+                                                       **(dict(whole=True) if self.whole else {})))
             if self.window is not None:
                 executor = getattr(engine, 'model_executor', None)
                 progress = getattr(executor, '_flash_s5_progress_recording', None)
-                eligible = native and progress is None and not policy.active
+                self.executor = executor
+                eligible = (progress is None) if self.whole else (native and progress is None and not policy.active)
                 scheduler = getattr(engine, 'scheduler', None)
                 stats = (len(getattr(engine, 'batch_queue', None) or ()),
                          len(getattr(scheduler, 'running', None) or ()),
@@ -254,6 +276,11 @@ class EngineSide:
         """The tag for one stock RPC (collective_rpc send), or None: untagged."""
         fast = int(self.fast and self.native_arm and method == 'sample_tokens')
         anatomy = self.window.tag(method) if self.window is not None else TAG_NONE
+        if (anatomy == TAG_RECORD and self.whole
+                and getattr(self.executor, '_flash_s5_progress_recording', None) is not None):
+            anatomy = TAG_NONE          # whole-run: a native chunk began inside this step; its own rows own the RPC
+            self.window.counters['tagged'] -= 1
+            self.counters['whole_skips'] += 1
         if not fast and anatomy == TAG_NONE:
             return None
         self.counters['fast_tags'] += fast

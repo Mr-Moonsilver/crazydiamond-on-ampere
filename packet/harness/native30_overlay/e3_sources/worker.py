@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# [crazydiamond-on-ampere] MODIFIED vLLM FILE. Base: vLLM commit dc36fcce902a63eab06c1b93a5c4a5ee178a0c56,
-# [crazydiamond-on-ampere] upstream path vllm/v1/worker/gpu_worker.py. Changed by the Flash-Next engine overlay (build-6).
-# [crazydiamond-on-ampere] Apache-2.0 like the original; see NOTICE and PROVENANCE.md in the repository root.
 """A GPU worker class."""
 
 import gc
@@ -969,6 +966,7 @@ class Worker(WorkerBase):
             verbose=self.observability_config.jit_monitor_verbose,
         )
 
+        _flash_d3_config_line(self)  # Flash-Next D3 (seam_mtp1cfg.py): MTP1_CONFIG after warmup and capture
         # Freeze the worker heap so the GC won't scan static objects
         # (model weights, KV caches, CUDA graphs) during inference.
         freeze_gc_heap()
@@ -1630,3 +1628,41 @@ def init_worker_distributed_environment(
     # Init ec connector here before KV caches init
     # NOTE: We do not init KV caches for Encoder-only instance in EPD disagg mode
     ensure_ec_transfer_initialized(vllm_config)
+
+
+# --- Flash-Next D3 (tmp/final-engine/mtp-fit/d3/seams/seam_mtp1cfg.py): effective speculative configuration ---
+def _flash_d3_config_line(worker) -> None:
+    import json as _json
+
+    rank = getattr(worker, "rank", None)
+    try:
+        vc = worker.vllm_config
+        sc = vc.speculative_config
+        runner = worker.model_runner
+        kvc = getattr(runner, "kv_cache_config", None)
+        groups = list(getattr(kvc, "kv_cache_groups", None) or [])
+        specs = [g.kv_cache_spec for g in groups]
+        attention = sorted({int(s.block_size) for s in specs if "Attention" in type(s).__name__})
+        speculator = getattr(runner, "speculator", None)
+        sizes = list(getattr(vc.compilation_config, "cudagraph_capture_sizes", None) or [])
+        record = dict(
+            rank=rank,
+            spec="none" if sc is None else str(sc.method),
+            k=0 if sc is None else int(sc.num_speculative_tokens),
+            disable_eagle_block_drop=None if sc is None else bool(sc.disable_eagle_block_drop),
+            use_eagle_block_drop=False if sc is None else bool(sc.use_eagle_block_drop()),
+            dql=getattr(runner, "decode_query_len", None),
+            block_size=attention[0] if len(attention) == 1 else None,
+            block_sizes=sorted({int(s.block_size) for s in specs}),
+            num_blocks=None if kvc is None else int(kvc.num_blocks),
+            kv_groups=len(groups),
+            prefix_match_unit=getattr(vc.cache_config, "prefix_match_unit", None),
+            speculator=None if speculator is None else type(speculator).__name__,
+            draft_layers=None if speculator is None else len(getattr(speculator, "draft_attn_layer_names", ()) or ()),
+            capture_max=max(sizes) if sizes else None,
+            capture_count=len(sizes),
+        )
+    except Exception as exc:  # the gate treats this as a missing line
+        record = dict(rank=rank, error="%s: %s" % (type(exc).__name__, str(exc)[:200]))
+    logger.info("MTP1_CONFIG %s", _json.dumps(record, sort_keys=True))
+# --- end Flash-Next D3 ---

@@ -75,9 +75,11 @@ class NativeScoreWorkspace:
         self.uses = 0
         self.peak_bytes = 0
         raw = bindings._workspace_buffer
-        if (bindings._workspace_bytes != 200 * 1024 * 1024
+        # K0 4,048-row card (kernels-2, 25 Nov 2026): above 2,048 rows prepare_workspace funds the lane in proportion,
+        # so the view needs at least the 200 MiB the 2,048-row lane has; it stays the workspace's last 64 MiB.
+        if (bindings._workspace_bytes < 200 * 1024 * 1024
                 or raw.dtype != bindings.torch.uint8 or not raw.is_contiguous()):
-            raise LanePrivateError('native score requires the unchanged 200 MiB byte workspace')
+            raise LanePrivateError('native score requires a funded byte workspace of at least 200 MiB')
         self.raw = raw
         self.storage = raw[-SCORE_BYTES:].view(bindings.torch.float32)
         if _pointer(self.storage, 'score') != _pointer(raw, 'workspace') + bindings._workspace_bytes - SCORE_BYTES:

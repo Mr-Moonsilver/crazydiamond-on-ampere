@@ -628,7 +628,7 @@ class LaneForward:
     def __init__(self, model, inputs, *, stream, tp_group=None, tp_comm=None,
                  forward_context=None, ple_scratch=None, attention_driver=None,
                  torch_module=None, clock=time.monotonic_ns, prefill_owners=None,
-                 private_scope=None):
+                 private_scope=None, draft_store=None):
         if not all(callable(getattr(model, m, None)) for m in (
                 '_flash_e3_forward_prefix', '_flash_e3_forward_layer', '_flash_e3_forward_suffix')):
             raise ModelHookError('model does not carry the generated lane forward methods')
@@ -637,8 +637,12 @@ class LaneForward:
                 raise ModelHookError(f'lane inputs are missing {name!r}')
         if inputs.get('deepstack_input_embeds') is not None:
             raise ModelHookError('deepstack inputs are not supported in the lane')
-        if getattr(model, '_mtp_hidden_buffer', None) is not None:
+        # D3 P8 (phaseb seam_p8_model_hooks.py): under MTP the lane needs the draft store, which writes layer 48's
+        # prompt KV itself (the lane never writes the stock _mtp_hidden_buffer)
+        if getattr(model, '_mtp_hidden_buffer', None) is not None and draft_store is None:
             raise ModelHookError('MTP hidden buffer is not supported in the lane')
+        if draft_store is not None and 'draft_input_ids' not in inputs:
+            raise ModelHookError('draft store needs the chunk\'s draft input ids')
         if (tp_group is None) != (tp_comm is None):
             raise ModelHookError('TP group and lane communicator go together')
         self.model = model
@@ -650,6 +654,7 @@ class LaneForward:
         self.ple_scratch = ple_scratch
         self.prefill_owners = prefill_owners
         self.private_scope = private_scope
+        self.draft_store = draft_store
         self.attention_driver = attention_driver
         self.torch = torch_module
         self.clock = clock
@@ -755,6 +760,9 @@ class LaneForward:
                     self.hidden_states, self.block_output, self.injection, self.end_layer - 1)
             else:
                 self.output = None
+                if self.draft_store is not None:
+                    from .fresh_disc import store
+                    store(self.draft_store.run, self)     # D3 P8: layer 48's K/V and indexer keys for the chunk rows
         self.state = 'finished'
         return self._record(None, 'suffix', started)
 

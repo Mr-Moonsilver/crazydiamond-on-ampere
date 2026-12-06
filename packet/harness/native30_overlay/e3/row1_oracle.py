@@ -27,7 +27,7 @@ import time
 import types
 from dataclasses import dataclass, field
 
-from .e3_types import E3ContractError, E3Pending, LaneId, LaneRole, TransactionId
+from .e3_types import PAGE_TOKENS, E3ContractError, E3Pending, LaneId, LaneRole, TransactionId
 
 # The pinned reference's own route names; the actual operation names differ for
 # the compact route, so the mapping is explicit rather than assumed.
@@ -425,7 +425,7 @@ class Row1Qualifier:
     """Strict serial qualification of one transaction's actual sparse route."""
 
     def __init__(self, store, *, transaction, lane, backend, epochs,
-                 page_rows=4048, row_width=512, clock=time.monotonic_ns):
+                 page_rows=PAGE_TOKENS, row_width=512, clock=time.monotonic_ns):
         if type(store) is not Row1RecordStore:
             raise Row1OracleError('qualifier needs the bounded record store')
         if type(transaction) is not TransactionId:

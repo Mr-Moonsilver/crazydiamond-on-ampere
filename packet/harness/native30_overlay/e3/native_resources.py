@@ -517,7 +517,14 @@ class WorkerHandoffServer:
             else:
                 for name, layer in layers:
                     operation.register_source(name, layer._qsa_host_kv)
-            operation.begin_forward(layers=tuple(name for name, _ in layers))
+            # D3 P8 (phaseb seam_p8_resources.py): the store-only draft layer runs in the last stage's suffix
+            store = getattr(runner, '_flash_d3_draft_store', None)
+            draft = () if store is None else (store.layer_name,)
+            if store is not None:
+                operation.register_source(store.layer_name, store.host_kv)
+                if getattr(operation, 'prefetch_exclude_store_only', False) is True:
+                    operation.mark_store_only(store.layer_name)
+            operation.begin_forward(layers=tuple(name for name, _ in layers) + draft)
         except BaseException:
             operation.cancel('operation layer binding failed')
             raise

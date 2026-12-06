@@ -67,7 +67,7 @@ BLOCK_POOL_PATH = 'v1/core/block_pool.py'
 SCHEDULER_PATH = 'v1/core/sched/scheduler.py'
 
 # Verified pinned bytes this provider reasons about. Any drift is refused.
-SINGLE_TYPE_SHA256 = 'c6b8ed3235f5db9110c44f5de0991d796a97a9aafa6cb2706df134fca18d7f18'
+SINGLE_TYPE_SHA256 = 'c49dcf97240537443c956c249b9c0e2baf3c5c77a6afeec28eb0a2a48de2ac18'
 KV_CACHE_MANAGER_SHA256 = '58800535eda854580d84e1025bf32fe01b2a43ce0bba501b4f3d125e4f2c8afa'
 MODEL_STATE_SHA256 = '1b25dc38e570473a4a9058e8cc8a66d1f0b15f338ed9e1e7ba16e34cf16bed4c'
 BLOCK_POOL_SHA256 = '7f781378710e616624f87d95ccc7b245e1e741c85f3751268e672c2a262038e8'

@@ -156,6 +156,8 @@ class WorkerNative:
             kwargs['private_scope'] = self.private_bindings.chunk_scope(chunk).scope
         if clock is not None:
             kwargs['clock'] = clock
+        if getattr(self, 'draft_store', None) is not None:
+            kwargs['draft_store'] = self.draft_store     # D3 P8
         model = local_text_model(self.runner.model)
         if self.text_model is not None and model is not self.text_model:
             raise NativeStartupError('local text backbone changed after native startup')
@@ -338,6 +340,11 @@ def install_worker_native(runner, *, chunk_tokens, env=None, torch_module=None,
                           compilation=compilation, full_identity=full_identity,
                           decode_owner=decode_owner, prefill_streams=prefill_streams,
                           private_bindings=private_bindings, text_model=model)
+    if os.environ.get('FLASH_D3_W2R_RELEASED') == '1':
+        from .draft_prefill import bind as _bind_draft_store     # D3 P8 (phaseb seam_p8_startup.py)
+        native.draft_store = _bind_draft_store(runner, model)
+        from .lane_spec import bind as _bind_lane_spec           # D3 P4-B (phaseb seam_p4b_startup.py)
+        native.lane_spec = _bind_lane_spec(runner)
     runner._flash_s5_native = native
     runner._flash_s5_compilation = compilation
     runner._flash_s5_comms = comms

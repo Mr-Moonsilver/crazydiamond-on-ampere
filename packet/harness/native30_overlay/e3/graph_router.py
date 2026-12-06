@@ -799,6 +799,14 @@ class NativeDecodeRoute:
 
 
 @dataclass(frozen=True)
+class EagerCompletion:
+    lease_id: int
+    context_id: int
+    storage_epoch: int
+    host_submit_seq: int
+
+
+@dataclass(frozen=True)
 class NativeReplayLease:
     """One host-submitted native decode replay awaiting its queried event.
 
@@ -1354,6 +1362,36 @@ class GraphRouter:
             raise GraphUnclean('decode storage is not persistently retained')
         self._require_decode_lane()
         return owner
+
+    def green_eager_bank(self, epoch, generation):
+        self._require_native_owner()
+        bank = self.banks.get('decode-split')
+        if (self.engine_epoch != epoch or self.current_mode != 'decode-split'
+                or self.route_generation != generation or bank is None or not bank.ready
+                or self.probe() != (bank.context.context_id, bank.context.stream_token)):
+            raise GraphRoutingError('retained eager epoch, bank or stream differs')
+        return bank
+
+    def green_eager_target(self, bank, record_event, forward):
+        self.poll_native_replays()
+        if self.native_pending >= self.max_native_pending:
+            raise E3Pending('retained eager completion queue full')
+        self._lease_seq += 1
+        self._host_seq += 1
+        lease = EagerCompletion(self._lease_seq, bank.context.context_id,
+                                self.handle.storage_epoch, self._host_seq)
+        try:
+            output = forward()
+            event = record_event()
+            if event.stream_token != bank.context.stream_token or not callable(event.query):
+                raise GraphRoutingError('retained eager completion stream differs')
+        except BaseException:
+            self._quarantine_bank(bank, 'retained eager forward completion unknown')
+            raise
+        # The same queried event queue protects transitions and advances the watermark.
+        self._native_pending[lease.lease_id] = (lease, bank, event)
+        self._native_submitted += 1
+        return output
 
     def native_decode_route(self, descriptor):
         """Typed, transaction-free route for one ordinary decode SchedulerOutput.

@@ -321,6 +321,8 @@ class OverlapObserver:
                         chunk=[transaction.chunk_start, transaction.chunk_end],
                         part=index, parts=len(parts),
                         fields=['rank', 'op_seq', 'kind', 'layer', 'lo_ns', 'hi_ns'], ops=part)
+            if 'engine_epoch' in frame_info:
+                body.update(engine_epoch=transaction.engine_epoch, generation=transaction.request_generation)
             if index == 0:
                 body.update(frame_info, seqs=_ranges(stats.get('seqs', ())), consumer=obs['consumer'])
             text = OBSERVE_LINE + json.dumps(body, separators=(',', ':'), sort_keys=True)
@@ -423,6 +425,12 @@ class StagedAdmissionController(PrefillAdmissionController):
     def __init__(self, scheduler, **kwargs):
         super().__init__(scheduler, **kwargs)
         self.successor = None
+        flag = os.environ.get('FLASH_S5_B2_K0_TERMINAL', '0')
+        if flag not in ('0', '1'):
+            raise E3ContractError('invalid FLASH_S5_B2_K0_TERMINAL')
+        self.b2_terminal = flag == '1'
+        if self.b2_terminal and getattr(getattr(scheduler, 'vllm_config', None), 'speculative_config', None) is not None:
+            raise E3ContractError('B2 terminal switches require K0')
         self._view = None
         self._successor_queue = None
         self.overlap_counters = dict(successors=0, promoted=0, successor_cancels=0,
@@ -434,6 +442,73 @@ class StagedAdmissionController(PrefillAdmissionController):
         # exact pair keeps its two keys; ``terminal_mismatch``: the plan named n+1 terminal and admission did not (admitted as
         # an ordinary successor, counted, never raised).
         self.terminal_counters = dict(terminal_admits=0, terminal_mismatch=0)
+
+    def parked_count(self):
+        count = super().parked_count()
+        if self._foreign_successor():
+            return count + 1
+        return count
+
+    def _foreign_successor(self):
+        older, newer = self.parked, self.successor
+        if older is None or newer is None or older.transaction.same_request(newer.transaction):
+            return False
+        if (not self.b2_terminal or older.transaction.request_uid == newer.transaction.request_uid
+                or older.transaction.engine_epoch != newer.transaction.engine_epoch
+                or newer.transaction.txn_seq <= older.transaction.txn_seq or not older.admission.terminal
+                or older.admission.remaining_tokens != 1):
+            raise E3ContractError('invalid cross-request terminal successor')
+        return True
+
+    def _native_admission_disabled(self, scheduler):
+        owner = getattr(scheduler, '_flash_s5_driver', None)
+        offer = getattr(self.successor, 'b2_window', None)
+        if offer and offer[1] == 'outside' and getattr(owner, '_b2_abort_pair', None):
+            # Stock can unlink A before the last abort acknowledgement. Its old
+            # intent grants no further admission while this specific pair drains.
+            return True
+        return super()._native_admission_disabled(scheduler)
+
+    def _b2_prefix_stable(self, scheduler, older, request, hit):
+        """Could publishing A extend B's current hit? Test the first still-missing chained hash."""
+        unit = getattr(scheduler, 'hash_block_size', None)
+        if type(unit) is not int or unit < 1 or type(hit) is not int or hit < 0:
+            return False
+        boundary = (hit // unit + 1) * unit
+        if boundary > min(older.transaction.chunk_end, request.num_tokens - 1):
+            return True
+        index = boundary // unit - 1
+        left = getattr(older.request, 'block_hashes', None)
+        right = getattr(request, 'block_hashes', None)
+        if left is None or right is None or min(len(left), len(right)) <= index:
+            return False
+        return left[index] != right[index]
+
+    def _b2_reserve(self, scheduler, request):
+        """Park B through the normal allocator on its original queue, with its own history."""
+        older = self.parked
+        if (not self.b2_terminal or scheduler is not self._scheduler or older is None
+                or older.failed or self.successor is not None or older.admission is None
+                or not older.admission.terminal or older.admission.remaining_tokens != 1
+                or request.request_id == older.transaction.request_uid
+                or scheduler.requests.get(request.request_id) is not request
+                or scheduler.requests.get(older.request.request_id) is not older.request
+                or self._environment_refuses(scheduler)
+                or len(scheduler.running) + getattr(scheduler, 'num_waiting_for_streaming_input', 0) + 2
+                > scheduler.max_num_running_reqs):
+            return None
+        owner = getattr(scheduler, '_flash_s5_driver', None)
+        if owner is None or not owner.b2_reservation_allowed(older):
+            return None
+        queue = self._queue(scheduler)
+        found = self._waiting_object(scheduler, queue, request) if queue else None
+        if found is None:
+            return None
+        self.parked = None
+        try:
+            return self._admit_selected(scheduler, owner, found[0], request, None, predecessor=older)
+        finally:
+            self.successor, self.parked = self.parked, older
 
     # -- successor admission ------------------------------------------------
     def _queue(self, scheduler):
@@ -448,6 +523,8 @@ class StagedAdmissionController(PrefillAdmissionController):
         if self.successor is not None or parked.failed or parked.admission is None:
             return None
         owner = getattr(scheduler, '_flash_s5_driver', None)
+        if self.b2_terminal and parked.admission.terminal and owner is not None:
+            return owner.b2_window_reserve(parked)
         query = getattr(owner, 'successor_admissible', None)
         if not callable(query) or not query(parked.transaction):
             return None
@@ -575,6 +652,12 @@ class StagedAdmissionController(PrefillAdmissionController):
         parked = self.parked
         if parked is None or parked.transaction != transaction:
             raise E3ContractError('chunks commit in order: the oldest first')
+        if self._foreign_successor():
+            # A hands its real queue the remaining decode row. B keeps its original queue.
+            request = super().commit(transaction, proof)
+            self.parked, self.successor = successor, None
+            self.overlap_counters['promoted'] += 1
+            return request
         queue, parked.queue = parked.queue, _NoRequeue()
         try:
             request = super().commit(transaction, proof)
@@ -592,8 +675,14 @@ class StagedAdmissionController(PrefillAdmissionController):
         if successor is None:
             return super().cancel(transaction, proof=proof, never_submitted=never_submitted)
         if transaction != successor.transaction:
+            if (self._foreign_successor() and transaction == self.parked.transaction
+                    and transaction == getattr(self, '_b2_abort_predecessor', None)):
+                request = super().cancel(transaction, proof=proof, never_submitted=never_submitted)
+                self.parked, self.successor = successor, None
+                return request
             raise E3ContractError('the successor is retired before the older chunk')
-        older, identities = self.parked, dict(self._request_identities)
+        older = self.parked
+        identities = None if self._foreign_successor() else dict(self._request_identities)
         self.parked = successor
         try:
             request = super().cancel(transaction, proof=proof, never_submitted=never_submitted)
@@ -602,7 +691,8 @@ class StagedAdmissionController(PrefillAdmissionController):
             raise
         # The older chunk of the same request is still live and keeps its identity.
         self.parked, self.successor = older, None
-        self._request_identities = identities
+        if identities is not None:
+            self._request_identities = identities
         self.overlap_counters['successor_cancels'] += 1
         return request
 
@@ -636,10 +726,18 @@ class StagedAdmissionController(PrefillAdmissionController):
             if type(ack) is not ReleaseAck or not ack.request_closed:
                 raise E3ContractError('partial retirement needs closed typed rows')
             self.note_worker_release(ack)
+        foreign = self._foreign_successor()
+        if foreign:
+            identity = self._request_identities.get(transaction.request_uid)
+            if identity is None or identity[0] is not record.request or identity[1] != transaction.request_generation:
+                raise E3ContractError('partial retirement has a stale successor identity')
         self.leases.release_after_workers(record.ticket, releases, opened)
         self.frontier.cancel(transaction)
+        self._g2_release(record, 'freed_retire')        # G2: no-op without a checkpoint
         if record.capture is not None and record.capture.release_retained(self._scheduler):
             self.retained_releases += 1
+        if foreign:
+            del self._request_identities[transaction.request_uid]
         self.successor = None
         self.cancels += 1
         self.overlap_counters['partial_successor_retires'] += 1
@@ -684,6 +782,7 @@ class OverlapSegmentDriver(StagedSegmentDriver):
         # inwait build-2 (DESIGN-2): admit n+1 once n's stage 0 reached its finalize, not at its release.  Off until selected;
         # _frame_ready still holds n+1's open until stage 0 released n, so only the engine's frame comes earlier.
         self.early_successor = False
+        self._b2_abort_pair = None
         self.exact_successor = False
         # parity-2 A: off until selected, so an installed engine with no selection is the base; needs the exact successor.
         self.terminal_successor = False
@@ -696,8 +795,191 @@ class OverlapSegmentDriver(StagedSegmentDriver):
         self._inwait_poll_ns = {0: None, 1: None}
 
     # -- the composed per-chunk fields, per frame -------------------------------
+    def install(self):
+        result = super().install()
+        cfg = getattr(self.scheduler, 'vllm_config', None)
+        disc_gdn = os.environ.get('FLASH_D3_FRESH_DISC_GDN', '0')
+        if disc_gdn not in ('0','1') or (disc_gdn == '1' and
+                (os.environ.get('FLASH_D3_W2R_RELEASED'), os.environ.get('FLASH_ATTN_META_GDN_SPEC')) != ('1','1')):
+            raise DriverError('invalid fresh-disc GDN permission')
+        if disc_gdn == '1' and os.environ.get('FLASH_ATTN_META_GDN_BATCH') != '1':
+            raise DriverError('fresh-disc GDN needs the registered attn-meta builder')
+        if os.environ.get('FLASH_D3_W2R_RELEASED') == '1':
+            from . import spec_caps
+            if spec_caps.spec_shape(cfg) != ('mtp', 1) or os.environ.get('FLASH_ATTN_META_GDN_SPEC','0') != disc_gdn:
+                raise DriverError('w2r requires MTP-1 and ordinary attention metadata')
+        if getattr(cfg, 'speculative_config', None) is None:
+            return result
+        from . import spec_caps
+        if spec_caps.spec_shape(cfg) != ('mtp', 1):
+            return result
+        self._w2_lease = os.environ.get('FLASH_D3_W2_DECODE', '0') == '1'
+        if not self._w2_lease:
+            if os.environ.get('FLASH_D3_W2R_RELEASED') == '1':
+                raise DriverError('released MTP requires W2 decode')
+            return result
+        self._w2_released = os.environ.get('FLASH_D3_W2R_RELEASED') == '1'
+        if self._w2_released and os.environ.get('FLASH_D3_GREEN_EAGER') != '1':
+            raise DriverError('released MTP requires the green fallback for uncaptured verify shapes')
+        self._w2_entered = False
+        self._w2_seq = 0
+        self._w2_done = 0
+        self._w2_pending = {}
+        self._w2_rejected = set()
+        self._w2_last_owners = set()
+        update = self.scheduler.update_from_output
+
+        def complete(output, model_runner_output):
+            updated = update(output, model_runner_output)
+            if getattr(self.scheduler, '_w2r', None) is not None:
+                self.scheduler._w2r.tick(self.scheduler)
+            receipt = self._w2_pending.pop(id(output), None)
+            if receipt is not None:
+                ended_ns = time.monotonic_ns()
+                seq, bank, cause, start_ns, owners, tokens, returned = receipt
+                self._w2_done += 1
+                for uid, drafts in output.scheduled_spec_decode_tokens.items():
+                    self._w2_rejected.discard(uid)
+                    index = model_runner_output.req_id_to_index.get(uid)
+                    if (drafts and index is not None and model_runner_output.sampled_token_ids
+                            and not (getattr(output, 'num_invalid_spec_tokens', None) or {}).get(uid)):
+                        if len(model_runner_output.sampled_token_ids[index]) == 1:
+                            self._w2_rejected.add(uid)
+                self._w2_rejected.intersection_update(self.scheduler.requests)
+                if self._w2_entered and not self._w2_pending and not self.scheduler.has_requests() and not getattr(self.engine, 'batch_queue', ()):
+                    if self._split_ready:
+                        self._w2_switch(False, 'idle-closeout')
+                    self._w2_entered = False
+                _progress_logger().info('MTP1_DECODE_STEP %s', json.dumps(dict(
+                    epoch=self.engine_epoch, seq=seq, bank=bank, cause=cause, owners=owners,
+                    tokens=tokens, mixed_return=returned, begin_ns=start_ns, end_ns=ended_ns,
+                    **({'padded_tail_owners': len(output._flash_w2_padded_tails)}
+                       if hasattr(output, '_flash_w2_padded_tails') else {}),
+                    **({'green_generation': output._flash_green_generation}
+                       if hasattr(output, '_flash_green_generation') else {}))))
+            return updated
+
+        self.scheduler.update_from_output = complete
+        return result
+
+    def _w2_switch(self, split, reason):
+        from .engine_driver import ROUTE_BANK_SPLIT
+        if (self.tx is not None or self._retained is not None or self.controller.active
+                or self._control is not None or self._route_exchange() is not None):
+            raise DriverError('W2 transition conflicts with a live route owner')
+        generation = self.route_generation
+        deadline = self.clock() + self.reply_timeout_s
+        if not split:
+            self.o3_return_full(reason)
+        while self._split_ready != split:
+            if self.clock() >= deadline:
+                raise DriverError('W2 coordinated bank acknowledgement timeout')
+            if split and self._route_exchange() is None:
+                if not self._inflight:
+                    try:
+                        self._issue_transition(ROUTE_BANK_SPLIT)
+                    except E3Pending:
+                        pass  # the original worker drain has not retired
+            else:
+                self._drive_route()
+            self._drain()
+            if self._split_ready != split:
+                time.sleep(0.001)
+        if self.route_generation != generation + 1 or self._return_pending is not None:
+            raise DriverError('W2 bank generation mismatch')
+
+    def _w2_quiet_lease(self):
+        return (self.auto_arm.manual_owned and not self.scheduler.waiting
+                and not getattr(self.scheduler, 'skipped_waiting', ())
+                and bool(self.scheduler.running)
+                and all(r.num_computed_tokens >= r.num_prompt_tokens
+                        for r in self.scheduler.running))
+
+    def park(self, output):
+        parked = super().park(output)
+        if (getattr(self, '_w2_entered', False) and not output.num_scheduled_tokens
+                and not self.scheduler.has_unfinished_requests() and not self._w2_pending):
+            if self._split_ready:
+                self._w2_switch(False, 'idle-closeout')
+            self._w2_entered = False
+        if parked or not hasattr(self, '_w2_pending') or not output.num_scheduled_tokens:
+            return parked
+        widths = output.num_scheduled_tokens
+        # schedule() advances the frontier before returning SchedulerOutput.
+        before = {uid: self.scheduler.requests[uid].num_computed_tokens - n
+                  for uid, n in widths.items()}
+        handback = {uid for uid, n in widths.items() if n == 1
+                    and before[uid] + 1 == self.scheduler.requests[uid].num_prompt_tokens}
+        released = getattr(self, '_w2_released', False) and not self.auto_arm.manual_owned
+        padded_tails = ()
+        if released and self._split_ready:
+            padded_tails = tuple(uid for uid, n in widths.items() if n == 2
+                                 and before[uid] + 1 == self.scheduler.requests[uid].num_prompt_tokens
+                                 and output.scheduled_spec_decode_tokens.get(uid) == [-1])
+            handback.update(padded_tails)
+        decode = {uid for uid in widths
+                  if before[uid] >= self.scheduler.requests[uid].num_prompt_tokens}
+        if not (handback or decode):
+            return parked  # prefill-only step
+        prefill = len(widths) - len(handback | decode)
+        if prefill and self._split_ready:
+            raise DriverError('ordinary prefill reached a retained decode bank')
+        started = time.monotonic_ns()
+        mixed = not prefill and set(widths.values()) == {1, 2}
+        cause = 'other'
+        if handback:
+            cause = 'first token after prefill handback'
+        elif self._w2_last_owners.intersection(output.finished_req_ids):
+            cause = 'finish'
+        elif mixed and any(uid in self._w2_rejected and n == 1 for uid, n in widths.items()):
+            cause = 'rejection-shape'
+        returned = mixed and self._split_ready
+        native_eager = (released and self._split_ready and not prefill
+                        and self._return_pending is None and self._route_exchange() is None
+                        and (set(widths.values()) in ({1}, {1, 2}) or (padded_tails and set(widths.values()) == {2}))
+                        and getattr(output, 'flash_e3_transaction', None) is None
+                        and all(len(output.scheduled_spec_decode_tokens.get(uid, ())) == n-1
+                                for uid, n in widths.items()))
+        if released and self._split_ready and (set(widths.values()) != {2} or padded_tails) and not native_eager:
+            raise DriverError('released verify without a proven stable SPLIT owner')
+        keep_mixed = (returned and os.environ.get('FLASH_D3_GREEN_EAGER') == '1'
+                      and self._w2_lease and self.auto_arm.manual_owned
+                      and len(widths) <= 8 and self.tx is None and self._route_exchange() is None
+                      and all(len(output.scheduled_spec_decode_tokens.get(uid, ())) == n-1
+                              for uid,n in widths.items()))
+        if keep_mixed or native_eager:
+            if padded_tails:
+                output._flash_w2_padded_tails = padded_tails
+            output._flash_green_generation = self.route_generation
+            if not released:
+                self._w2_after_green = self.route_generation
+            returned = False
+        elif (getattr(self, '_w2_after_green', None) == self.route_generation and self._split_ready
+              and set(widths.values()) == {1}):
+            self._w2_switch(False, 'one-token-after-mixed')
+            self._w2_entered = False
+        if returned:
+            self._w2_switch(False, 'mixed-verify')
+            self._w2_entered = False
+        elif (not released and self._w2_lease and not self._split_ready and not handback and not prefill
+                and set(widths.values()) == {2}
+                and all(len(output.scheduled_spec_decode_tokens.get(uid, ())) == 1 for uid in widths)
+                and self._w2_quiet_lease()):
+            self._w2_switch(True, 'quiet-verify')
+            self._w2_entered = True
+        self._w2_last_owners = set(widths)
+        self._w2_seq += 1
+        bank = 'SPLIT' if self._split_ready else 'FULL'
+        output._flash_w2_decode = (self.engine_epoch, self._w2_seq, bank)
+        self._w2_pending[id(output)] = (self._w2_seq, bank, cause if bank == 'FULL' else None,
+                                        started, len(widths), sum(widths.values()), returned)
+        return parked
+
     def _new_frame(self):
         frame = super()._new_frame()
+        if self.controller.b2_terminal:
+            # Both frame creation paths append this frame before any other can begin.
+            frame.stats['b2_begin_depth'] = len(self._frames) + 1
         attrs = self.__dict__
         frame.composed = {name: attrs[name] for name in COMPOSED_CHUNK_FIELDS if name in attrs}
         return frame
@@ -782,6 +1064,8 @@ class OverlapSegmentDriver(StagedSegmentDriver):
                 attrs['progress'] = progress
         frame = self._new_frame()
         frame.successor_of = older
+        if controller._foreign_successor():
+            frame.b2_predecessor_request = controller.parked.request
         frame.early = False
         if 0 not in older.released:
             self.inwait_counters['early_begins'] += 1
@@ -795,6 +1079,133 @@ class OverlapSegmentDriver(StagedSegmentDriver):
         self.overlap_counters['successor_frames'] += 1
         self._show_rest()
 
+    def b2_window_reserve(self, predecessor):
+        # A refused proof fixes this switch on the serial path for the rest of the transaction.
+        if getattr(predecessor, 'b2_window_checked', False) or not self.b2_reservation_allowed(predecessor):
+            return None
+        predecessor.b2_window_checked = True
+        outside_plan = None
+        if self._yield is None:
+            outside = self.auto_arm.b2_outside_choice(predecessor)
+            if outside is None:
+                offer = None
+            else:
+                request, outside_plan = outside
+                offer = ('outside', request)
+        else:
+            offer = self.auto_arm.b2_window_choice(predecessor)
+        if offer is None:
+            predecessor.b2_decision = 'serial-policy'
+            return None
+        path, request = offer
+        self._b2_window_append = request if path == 'between' else None
+        try:
+            admission = self.controller._b2_reserve(self.scheduler, request)
+        finally:
+            self._b2_window_append = None
+        predecessor.b2_decision = (path + '-reserved' if admission is not None else path + '-admission-refused')
+        if admission is not None:
+            if path == 'outside':
+                self.controller.successor.b2_outside_plan = outside_plan
+                self.controller.successor.b2_outside_owner = predecessor.request
+            self.controller.successor.b2_window = (
+                self._yield, path, predecessor.transaction, dict(self._admission_intent))
+        return admission
+
+    def _note_yield_begin(self, transaction):
+        # The speculative begin cannot change A's window. Replay this receipt after A's ordered commit.
+        record = self.controller._view
+        if record is not None and record.transaction == transaction and getattr(record, 'b2_window', None):
+            return
+        super()._note_yield_begin(transaction)
+
+    def b2_reservation_allowed(self, predecessor):
+        """Prove A owns this precise split residency before B can allocate or leave its scheduler queue."""
+        if (not self.stage_selected or not self.overlap_selected or not self.b1_fast or not self._split_ready
+                or self.stop_kind is not None or self.error is not None or self._native43 is not None
+                or self._control is not None or self._control_orphans or self._route_exchange() is not None
+                or self._return_pending is not None or self._profile_failure is not None
+                or self._retained is not None or self._o3_handback is not None
+                or self._b1_pending() is not None or len(self._frames) != 1):
+            return False
+        frame = self._frames[0]
+        if (frame.dead or frame.released != {0} or frame.chunk['tx'] != predecessor.transaction
+                or frame.chunk['admission'] is not predecessor.admission
+                or any(self._seq_route.get(seq, (None,))[0] is not frame
+                       for seq, kind in self._inflight.items() if kind != 'poll')):
+            return False
+        failure = self._b2_closure_failure(frame, 0)
+        if failure is not None:
+            rank, clause = failure
+            predecessor.b2_window_checked = True
+            predecessor.b2_decision = 'serial-closure-' + clause
+            _progress_logger().info('flash-s5 b2-reservation-refused %s', json.dumps(dict(
+                txn=predecessor.transaction.txn_seq, stage=0, rank=rank, clause=clause,
+                remaining_tokens=predecessor.admission.remaining_tokens)))
+            return False
+        policy = getattr(self, 'auto_arm', None)
+        return (callable(getattr(policy, '_o3_keeps_split', None)) and not policy.manual_owned and
+                policy._o3_keeps_split(predecessor.transaction.request_uid, predecessor.admission.remaining_tokens,
+                                       before_commit=True) is None)
+
+    def _b2_closure_failure(self, older, stage):
+        tx = older.chunk['tx']
+        adm = older.chunk['admission']
+        if stage not in older.released:
+            return None, 'stage-not-released'
+        if not adm.terminal:
+            return None, 'nonterminal'
+        if adm.remaining_tokens != 1:
+            return None, 'remaining-not-one'
+        for rank in self.stage_ranks[stage]:
+            ack = older.chunk['_release_acks'].get(rank)
+            if ack is None:
+                return rank, 'missing-ack'
+            if type(ack) is not ReleaseAck:
+                return rank, 'ack-type'
+            if not ack.closed:
+                return rank, 'ack-not-closed'
+            if ack.transaction != tx:
+                return rank, 'ack-transaction'
+            if ack.worker_rank != rank:
+                return rank, 'ack-rank'
+            if ack.state_epoch != adm.state_epoch:
+                return rank, 'ack-state-epoch'
+            report = older.chunk['reports'].get(rank)
+            if report is None:
+                return rank, 'missing-report'
+            if ack.completed_sequence != report.completed_sequence:
+                return rank, 'completed-sequence'
+        return None
+
+    def _b2_predecessor_closed(self, older, stage):
+        # A successor already owns a reservation at these call sites.
+        failure = self._b2_closure_failure(older, stage)
+        if failure is not None:
+            rank, clause = failure
+            raise DriverError(f'cross-request predecessor lacks its own closed row: '
+                              f'txn={older.chunk["tx"].txn_seq} stage={stage} rank={rank} clause={clause}')
+
+    def _b2_handoff_peer(self, transaction, admission):
+        """After A's ordered commit, only its own promoted B may share the SPLIT handback."""
+        older = self._scoped_frame
+        if (not self.b1_fast or older is None or not older.dead or older.chunk['tx'] != transaction
+                or older.chunk['admission'] is not admission or len(self._frames) != 1
+                or self.stop_kind is not None or self._return_pending is not None
+                or self._route_exchange() is not None):
+            return None
+        newer = self._frames[0]
+        request = getattr(newer, 'b2_predecessor_request', None)
+        record = self.controller.parked
+        if (request is None or newer.successor_of is not older or record is None or record.failed
+                or record.transaction != newer.chunk['tx'] or self.controller.successor is not None
+                or self.scheduler.requests.get(transaction.request_uid) is not request
+                or self.scheduler.requests.get(record.transaction.request_uid) is not record.request):
+            return None
+        for stage in (0, 1):
+            self._b2_predecessor_closed(older, stage)
+        return request, record.transaction
+
     def _frame_ready(self, frame, stage):
         """A successor's stage starts only after that stage released the older chunk."""
         older = getattr(frame, 'successor_of', None)
@@ -802,6 +1213,8 @@ class OverlapSegmentDriver(StagedSegmentDriver):
             return True
         if stage not in older.released:
             return False
+        if getattr(frame, 'b2_predecessor_request', None) is not None and frame.stage[stage]['phase'] == 'open':
+            self._b2_predecessor_closed(older, stage)
         if stage == 0 and frame.stage[0]['phase'] == 'bind':
             # The sender's PP channel may be rebound only after n's tickets retired.
             # With the deferred bind this is the same gate, reached just before n+1's PP_SEND.
@@ -810,13 +1223,102 @@ class OverlapSegmentDriver(StagedSegmentDriver):
                     and set(chunk['_receipt_acked']) == set(self.pp_peers))
         return True
 
+    def abort_terminal_peer(self, request_ids):
+        controller = self.controller
+        if not controller._foreign_successor():
+            return False
+        older, newer = controller.parked.transaction, controller.successor.transaction
+        targets = [tx for tx in (older, newer) if tx.request_uid in request_ids]
+        if not targets:
+            return False
+        if self.stop_kind is not None or len(targets) == 2:
+            self.stop('abort', drain=False)
+            return True
+        target = targets[0]
+        survivor = newer if target == older else older
+        if self._b2_abort_pair and self._b2_abort_pair != (target, survivor):
+            self.stop('abort', drain=False)
+        else:
+            self._b2_abort_pair = (target, survivor)
+        return True
+
+    def _drive_peer_abort(self):
+        target, survivor = self._b2_abort_pair
+        controller = self.controller
+        if not controller._foreign_successor():
+            raise DriverError('selective abort lost its request pair')
+        if any(kind != 'poll' for kind in self._inflight.values()):
+            return
+        frame = next((frame for frame in self._frames if frame.chunk['tx'] == target), None)
+        if frame is None:
+            if controller.successor.transaction != target:
+                raise DriverError('selective abort lost the predecessor frame')
+            controller.cancel(target, never_submitted=True)
+        else:
+            # Reuse the owned transport drain and rank closure checks for this frame alone.
+            self.stop_kind = 'abort'
+            controller._b2_abort_predecessor = target
+            try:
+                self._stop_frame(frame)
+            finally:
+                controller._b2_abort_predecessor = None
+                self.stop_kind = None
+            if not frame.dead:
+                return
+        if (controller.parked is None or controller.parked.transaction != survivor
+                or controller.successor is not None):
+            raise DriverError('selective abort did not retain the surviving lease')
+        record = controller.parked
+        offer = getattr(record, 'b2_window', None)
+        if offer is not None and offer[2] == target:
+            begun = any(frame.chunk['tx'] == survivor for frame in self._frames)
+            self.auto_arm.b2_cancelled_predecessor(record, begun)
+        self._b2_abort_pair = None
+        self._stop_rounds = self._stop_ticks = 0
+
+    def _note_terminal_route(self, reason, transaction=None, admission=None):
+        if reason == 'cancel' and self._b2_abort_pair is not None:
+            survivor = self._b2_abort_pair[1]
+            if self.controller.parked is None or self.controller.parked.transaction != survivor:
+                raise DriverError('selective abort lost the live SPLIT owner')
+            return
+        drain = getattr(self, '_b2_drain_return', None)
+        if drain is not None and transaction == drain:
+            self._return_pending = reason
+            return
+        record = self.controller.parked
+        offer = getattr(record, 'b2_window', None)
+        owns_pair = reason == 'handback' and offer is not None and offer[2] == transaction
+        peer = self._b2_handoff_peer(transaction, admission) if owns_pair else None
+        super()._note_terminal_route(reason, transaction, admission)
+        if not owns_pair or self._return_pending is None:
+            return
+        # O3 declined after B was reserved (e.g. the caller cancelled the window's bulk).
+        # A is already requeued. Drain B's one admitted chunk on SPLIT before FULL; admit no next chunk.
+        if peer is None:
+            raise DriverError('lost terminal peer at deferred FULL return')
+        self._b2_drain_return = record.transaction
+        self._return_pending = self._admission_intent = None
+        record.b2_window = None
+        if self._yield is not None:
+            self._end_yield('b2-drain-to-full')
+        self._record('b2_full_deferred', transaction=record.transaction.txn_seq,
+                     predecessor=transaction.txn_seq, route_generation=self.route_generation)
+
     def _drive(self):
+        if self._b2_abort_pair is not None:
+            self._drive_peer_abort()
+            return
         if not self._frames:
             return super()._drive()
         if self._chunk_command_blocked():
             return
-        self._maybe_commit()
         controller = self.controller
+        # Capture the reserved frame before an already-complete A can commit and promote it.
+        if (controller.successor is not None and getattr(controller.successor, 'b2_window', None)
+                and len(self._frames) == 1):
+            self._begin_successor()
+        self._maybe_commit()
         if (controller.successor is not None and self._frames
                 and not any(frame.chunk['tx'] == controller.successor.transaction for frame in self._frames)):
             self._begin_successor()
@@ -842,7 +1344,17 @@ class OverlapSegmentDriver(StagedSegmentDriver):
         in_wait = self.inwait and self._in_wait
         if in_wait and kind == 'poll':
             self._pace_wait_poll()
+        frame = self._scoped_frame
+        stamp_finalize = (self.controller.b2_terminal and frame is not None and self._scoped_stage == 1
+                          and kind == 'segment' and self._command.kind == SegmentKind.STATE_FINALIZE)
+        if stamp_finalize:
+            before_send = time.monotonic_ns()
         sequence = super()._submit_observed(kind, envelope, ranks, timeout_s=timeout_s)
+        if stamp_finalize:
+            # Capture before transport; a failed submission never reaches this point.
+            stamps = frame.stats.setdefault('b2_finalize_submit', {})
+            for rank in self._command.ranks:
+                stamps.setdefault(rank, before_send)
         if in_wait:
             self._note_wait('wait_sent', self._wait_kind(kind, self._command))
             if kind == 'poll':
@@ -862,6 +1374,9 @@ class OverlapSegmentDriver(StagedSegmentDriver):
             self.decode_step_counters['lazy_marked'] += 1
 
     def _decode_merge_wanted(self):
+        if (getattr(self, '_w2_entered', False) and self._split_ready
+                and self.auto_arm.manual_owned and self.decode_merge == 'chunk'):
+            return True  # W2's explicitly leased decode interval uses the ordinary merged cadence
         if self.decode_merge == 'always':
             return True
         if self.decode_merge not in ('chunk', 'off-small'):
@@ -885,6 +1400,12 @@ class OverlapSegmentDriver(StagedSegmentDriver):
                 self.decode_liveness.check(scheduler, self.decode_merge)
             except Exception:  # noqa: BLE001 - an observer never raises into the step
                 self.decode_liveness.counters['observer_errors'] = self.decode_liveness.counters.get('observer_errors', 0) + 1
+        if getattr(self, '_w2_entered', False):
+            # Queued work cannot force a speculative handback. Existing stock-prefill
+            # hold/return policy remains the sole owner of that ordinary return.
+            if self._split_ready and not scheduler.has_requests() and not self._w2_pending:
+                self._w2_switch(False, 'idle-closeout')  # idle closeout of our explicit witness lease
+            self._w2_entered = self._split_ready
         wanted = self._decode_merge_wanted()
         counters = self.decode_step_counters
         if wanted is not self._merge_active:
@@ -982,6 +1503,8 @@ class OverlapSegmentDriver(StagedSegmentDriver):
 
     def progress_in_wait(self):
         """_drive without _maybe_commit and _begin_successor, under the permit.  Polls are not counted as sends."""
+        if self._b2_abort_pair is not None:
+            return None
         if not (self.inwait and self._frames):
             return super().progress_in_wait()
         if not self._wait_permit() or not self.progress.wait_allowed():
@@ -1045,12 +1568,21 @@ class OverlapSegmentDriver(StagedSegmentDriver):
 
     def _ingest_report(self, report):
         observer = self.overlap_observer
-        if observer is None or self._scoped_frame is None:
+        frame = self._scoped_frame
+        if frame is None:
             return super()._ingest_report(report)
-        before = tuple(self._consumer_proofs)
+        before = tuple(self._consumer_proofs) if observer is not None else ()
         super()._ingest_report(report)
-        observer.note_report(self._scoped_frame, report, self._accepted_descriptors,
-                             before, tuple(self._consumer_proofs))
+        if observer is not None:
+            observer.note_report(frame, report, self._accepted_descriptors, before, tuple(self._consumer_proofs))
+        if self.controller.b2_terminal and report.worker_rank in self.stage_ranks[0] and not report.failed:
+            proven = frame.stats.setdefault('b2_work_proven', {})
+            if report.worker_rank not in proven:
+                for seq in report.completed_op_seqs:
+                    descriptor = self._accepted_descriptors.get((report.worker_rank, seq))
+                    if descriptor is not None and descriptor.kind == SegmentKind.LAYER:
+                        proven[report.worker_rank] = time.monotonic_ns()
+                        break
 
     # -- open -----------------------------------------------------------------
     def _apply_stage_open(self, values):
@@ -1168,6 +1700,17 @@ class OverlapSegmentDriver(StagedSegmentDriver):
     def _maybe_commit(self):
         oldest = self._frames[0] if self._frames else None
         super()._maybe_commit()
+        drain = getattr(self, '_b2_drain_return', None)
+        if drain is not None and oldest is not None and oldest.dead and oldest.chunk['tx'] == drain:
+            if self._frames or self.controller.active:
+                raise DriverError('deferred FULL found an unrelated owner')
+            self._b2_drain_return = None
+            self._return_pending = 'handback'
+            if self._retained is not None:
+                if self._retained['transaction'] != drain:
+                    raise DriverError('deferred FULL retained a different request')
+                # A nonterminal B already committed and requeued. Close its retained row on the normal all-rank path.
+                self.stop_kind = 'pause'
         if oldest is None or not oldest.dead or not self._frames:
             return
         successor = self._frames[0]
@@ -1193,8 +1736,35 @@ class OverlapSegmentDriver(StagedSegmentDriver):
             self._retained_cancel_request = None
             self._retained_cancel_acks = {}
 
+    def _apply_release(self, values):
+        if self.controller.b2_terminal and self._scoped_frame is not None and self.stop_kind is None:
+            # Capture the actual accepted worker/PP identities before commit resets the frame.
+            # Timestamps and the gated source rows are emitted together only after G2 commit.
+            record = self.controller._parked_for(self.tx)
+            self._scoped_frame.stats['b2_decision'] = getattr(record, 'b2_decision',
+                'outside-window' if self._yield is None else 'precommit-boundary-not-observed')
+            self._scoped_frame.stats['b2_owner'] = dict(
+                state=self.admission.state_epoch, route=self.route_generation, split=self._split_ready,
+                rows=[[a.worker_rank, a.transaction == self.tx, a.state_epoch, a.released, a.request_closed]
+                      for a in values],
+                binds=[[rank, a.transaction == self.tx, a.sender_rank, a.receiver_lane.worker_rank,
+                        a.receiver_lane == self.lanes.get(a.receiver_lane.worker_rank), a.bound,
+                        a.route_generation] for rank, a in self._bindings.items()],
+                pp_acked=sorted(self._receipt_acked),
+                reports=[[rank, r.transaction == self.tx, r.failed_code] for rank, r in self.reports.items()])
+        return super()._apply_release(values)
+
     def _stage_line(self, transaction, stats, both_ns):
         super()._stage_line(transaction, stats, both_ns)
+        if self.controller.b2_terminal:
+            # Raw timestamps, no timing inference from a frame open or a queued PP command.
+            _progress_logger().info('flash-s5 b2-terminal %s', json.dumps(dict(
+                engine_epoch=transaction.engine_epoch, txn=transaction.txn_seq,
+                generation=transaction.request_generation, start=transaction.chunk_start, end=transaction.chunk_end,
+                pp0_work_proven_ns=stats.get('b2_work_proven', {}),
+                pp1_finalize_submit_ns=stats.get('b2_finalize_submit', {}),
+                frame_begin_depth=stats.get('b2_begin_depth'), terminal_offer=stats.get('b2_decision'),
+                owner=stats.get('b2_owner')), separators=(',', ':')))
         refused, self._inwait_refused_chunk = self._inwait_refused_chunk, {}
         if refused and self.progress is not None:
             # Between commits, so it may name the older chunk for a successor's refusal.  A read: a retried receipt shows here.
@@ -1208,6 +1778,8 @@ class OverlapSegmentDriver(StagedSegmentDriver):
             info = dict(successor_of=stats.get('obs_successor_of'), early=stats.get('obs_early'),
                         deferred_bind=stats.get('obs_deferred'), stage_ranks=[list(self.stage_ranks[0]),
                                                                              list(self.stage_ranks[1])])
+            if self.controller.b2_terminal:
+                info.update(engine_epoch=transaction.engine_epoch, generation=transaction.request_generation)
             try:
                 logger = _progress_logger()
                 for line in observer.lines(transaction, stats, info):
@@ -1246,6 +1818,8 @@ class OverlapSegmentDriver(StagedSegmentDriver):
 
     # -- stop -----------------------------------------------------------------
     def _drive_stop(self):
+        self._b2_drain_return = None
+        self._b2_abort_pair = None
         controller = self.controller
         successor = controller.successor
         if (successor is not None and self._frames
@@ -1322,6 +1896,11 @@ class OverlapSegmentDriver(StagedSegmentDriver):
 
     def _retire_successor(self, frame, closed, opened_ranks):
         older = frame.successor_of
+        foreign = self.controller._foreign_successor()
+        if foreign:
+            # Before retiring B, require A's own typed terminal closure on each advanced rank.
+            for stage in {self.stage_of[rank] for rank in opened_ranks}:
+                self._b2_predecessor_closed(older, stage)
         with self._scope(frame):
             unopened = frozenset(self._all_ranks) - opened_ranks
             accepted = {rank for rank, _ in self.accepted_tickets}
@@ -1354,7 +1933,8 @@ class OverlapSegmentDriver(StagedSegmentDriver):
                 if self.stage_of[rank] not in older.released:
                     raise DriverError('a stage opened the successor before releasing the older chunk')
                 # This rank's row of n had moved into n+1 and closed with it.
-                older.closed_by_successor[rank] = rows[rank]
+                if not foreign:
+                    older.closed_by_successor[rank] = rows[rank]
             # No closure memory here: that record is the all-rank close of the older chunk.
             self._record('cancel', transaction=transaction.txn_seq, never_submitted=path == 'never-submitted',
                          closed_ranks=sorted(opened_ranks), unopened_ranks=sorted(unopened),
@@ -1570,6 +2150,15 @@ class OverlapSegmentDriver(StagedSegmentDriver):
 
     def stage_status(self):
         result = super().stage_status()
+        if hasattr(self, '_w2_pending'):
+            result['w2_decode'] = dict(epoch=self.engine_epoch, started=self._w2_seq,
+                                       ended=self._w2_done, pending=len(self._w2_pending))
+        if getattr(self.scheduler, '_w2r', None) is not None:
+            probe = getattr(self.scheduler.kv_cache_manager.block_pool, '_p11w', None)
+            if (probe is not None and probe.compressed is not None and not probe.compressed.pending
+                    and self.scheduler.get_request_counts() == (0, 0)):
+                probe.summary()
+            result['w2_decode']['admission'] = self.scheduler._w2r.snapshot(self.scheduler)
         result['overlap'] = dict(selected=self.overlap_selected, counters=dict(self.overlap_counters),
                                  controller=dict(self.controller.overlap_counters),
                                  refusals=dict(self.controller.overlap_refusals))

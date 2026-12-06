@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Final-engine SERVE launch, inside CT <ct-id> as root:  bash <packet>/serve-launch.sh engine|stock
-#   engine = the G0 candidate cxfx42 (overlay overlay-v16s5-g4-headroom-20261118a, launcher 0bf5b9a9, the b1
+#   engine = the G0 candidate cxfx42 (overlay overlay-v16s5-g4-headroom-20261118a-pp-ownership-1-determinism1-host-embed-1-d3coldfuse1-m16a-p1-b1g2-b2term2-k1ovl1, launcher 0bf5b9a9, the b1
 #            settings' S5_SETTINGS) with the serve changes only: EXTRA_ARGS without "--host 127.0.0.1" (binds 0.0.0.0:8000),
 #            MAX_MODEL_LEN / MAX_SEQS / QSA_ROWCACHE_SLOTS from serve-params.env, FLASH_S5_AUTH_ENV_FILE = the serve key.
 #            Then cxay12/cxfx42's n3 lane (n3.g2-live-0, auto-arm released) is selected once and held (b16's cx order).
@@ -20,16 +20,53 @@ ARM=${1:-}
 [[ $ARM == engine ]] || { echo "usage: serve-launch.sh engine|stock"; exit 2; }
 PK=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 R=${R:-}
+# P2 (= P1 + K1): FLASH_GDN_BA_OVERLAP is fixed by this packet's serve-params.env (K1_GDN_BA_OVERLAP); the
+# caller sets neither key.
+for k in FLASH_GDN_BA_OVERLAP K1_GDN_BA_OVERLAP; do
+  [[ -z ${!k+x} ]] || { echo "P2 refuses $k from the caller: serve-params.env K1_GDN_BA_OVERLAP sets it"; exit 2; }
+done
 source "$PK/serve-params.env" || { echo "serve-params.env missing"; exit 2; }
 H=${H:-$PK/harness}
 OUT=${OUT:-$R/data/serve-$SERVE_TAG-$ARM}
 AUTH_ENV=${AUTH_ENV:-$R/root/.flashnext-serve-$SERVE_TAG/vllm-api.env}
-OVERLAY=$R/data/vllm/flash-next-tp4/prod/overlay-v16s5-g4-headroom-20261118a
+OVERLAY=$R/data/vllm/flash-next-tp4/prod/overlay-v16s5-g4-headroom-20261118a-pp-ownership-1-determinism1-host-embed-1-d3coldfuse1-m16a-p1-b1g2-b2term2-k1ovl1
 TASK=$R/data/vllm/flash-next-tp4/prod; LAUNCHER=$TASK/run-flash-prod.sh
 DEFAULTS=$R/etc/default/vllm-flash; NEXT=$DEFAULTS.next; SETCFG=$R/tmp/setcfg.py
 SERVICE=vllm-flash; PROD=vllm-qwen38; CONTAINER=qwen-flash-prod; SERVICE_USER='<service-user>'
 OWNER_UID=${SERVE_OWNER_UID:-0}; OWNER=${SERVE_OWNER:-root}
 PORT=${SERVE_PORT:-8001}; URL=http://127.0.0.1:$PORT
+# P2 = P1 + K1 build-1 (gdn-smallrows builder, Thu 26 Nov 2026): P1's shape below plus FLASH_GDN_BA_OVERLAP from
+#   serve-params.env K1_GDN_BA_OVERLAP (1 = K1 on; 0 = the kill switch, P1's forward path).
+# P1 production promotion build-1 (kernels-2, Thu 26 Nov 2026): ONE engine shape, fixed here; the caller chooses nothing.
+#   K0: no MTP, no --speculative-config, the b1 settings' KV pool (2,150,000,000 B);
+#   the 3,344-row native chunk: the settings' FLASH_S5_CHUNK_TOKENS=2048 becomes 3344 (19 x 176; seam_comp fix A/B);
+#   the K0 cold fuse: FLASH_S5_COLD_NO_BLOCK_STOP=1 (needs Lever A, FLASH_S5_APPEND_NO_BLOCK_STOP=1, from the settings);
+#   M16 (a) (b) (c): FLASH_M16_LAYER_RELEASE/RESIDUAL_DROP/DRAFT_FREE=1, mask 1110; (d) FLASH_M16_MARLIN_WS is never set;
+#   PP_LAYER_PARTITION: the b1 settings' 24,24 (the D3 base's M12 25,23 is not carried).
+# The D3 base's other permissions (MTP, W2R, GDN-spec, fresh-disc GDN, prefetch fix, pool) and k0-chunk's keys are not
+# keys of this packet: set in the caller's environment, the launch is refused before any change. FLASH_D3_COMP_CHUNK,
+# FLASH_D3_COLD_FUSE and M16_LEVERS may be unset or 1 (their fixed value); any other value is refused.
+# serve_readback.py applies the same rule at import, with the same messages.
+for k in FLASH_D3_MTP FLASH_D3_W2R FLASH_D3_GDN_SPEC FLASH_D3_FRESH_DISC_GDN FLASH_D3_PREFETCH_FIX FLASH_D3_POOL FLASH_D3_K0C3_CHUNK FLASH_D3_K0_CHUNK; do
+  [[ -z ${!k+x} ]] || { echo "P1 refuses $k: not a key of this packet (one fixed K0 shape; unset it)"; exit 2; }
+done
+for k in FLASH_D3_COMP_CHUNK FLASH_D3_COLD_FUSE M16_LEVERS; do
+  [[ -z ${!k+x} || ${!k} == 1 ]] || { echo "P1 refuses $k=${!k}: fixed at 1 in this packet"; exit 2; }
+done
+CF=1; PF=0; CHUNK_ROWS=3344
+D3_W2_ENV=' FLASH_S5_COLD_NO_BLOCK_STOP=1 FLASH_M16_LAYER_RELEASE=1 FLASH_M16_RESIDUAL_DROP=1 FLASH_M16_DRAFT_FREE=1'
+# P2: K1 (GDN in_proj_ba beside in_proj_qkvz in captured decode graphs); 0 = no install (P1's forward path)
+[[ ${K1_GDN_BA_OVERLAP:-} == 0 || ${K1_GDN_BA_OVERLAP:-} == 1 ]] || { echo "P2 refuses K1_GDN_BA_OVERLAP=${K1_GDN_BA_OVERLAP:-<unset>} in serve-params.env: 0 or 1"; exit 2; }
+D3_W2_ENV+=" FLASH_GDN_BA_OVERLAP=$K1_GDN_BA_OVERLAP"
+P1_SWITCHES=(FLASH_S5_YIELD_FAST_HANDBACK FLASH_S5_G2_TAIL_FOLD FLASH_S5_B2_K0_TERMINAL)
+P1_MODE=""
+for k in "${P1_SWITCHES[@]}"; do
+  v=${!k-0}
+  [[ $v == 0 || $v == 1 ]] || { echo "invalid P1 switch $k"; exit 2; }
+  P1_MODE+=$v
+  if [[ $v == 1 ]]; then D3_W2_ENV+=" $k=1"; fi
+done
+case "$P1_MODE" in 000|100|110|111) ;; *) echo "invalid P1 B1/G2/B2 composition"; exit 2 ;; esac
 RUN_ID="serve-$SERVE_TAG-$ARM-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 HEALTH_DEADLINE_S=${HEALTH_DEADLINE_S:-1500}
 step() { printf '%s STEP %-16s rc=%s %s\n' "$(date +%T)" "$1" "$2" "${3:-}" | tee -a "$OUT/steps.log"; }
@@ -94,19 +131,33 @@ if [[ $ARM == engine ]]; then
   SERVE_SETTINGS=()
   for kv in "${S5_SETTINGS[@]}"; do
     case $kv in
-      "EXTRA_ARGS=$TRUNK_PROD_EXTRA_ARGS --host 127.0.0.1") SERVE_SETTINGS+=("EXTRA_ARGS=$TRUNK_PROD_EXTRA_ARGS") ;;
+      "EXTRA_ARGS=$TRUNK_PROD_EXTRA_ARGS --host 127.0.0.1") SERVE_SETTINGS+=("EXTRA_ARGS=$TRUNK_PROD_EXTRA_ARGS") ;;   # P1: K0, no spec config
       EXTRA_ARGS=*) die settings "unexpected EXTRA_ARGS in the b1 settings" ;;
       QSA_ROWCACHE_SLOTS=*) [[ $kv == "QSA_ROWCACHE_SLOTS=$ENGINE_ROWCACHE_SLOTS" ]] || SERVE_ROWCACHE_CHANGED=1
                             SERVE_SETTINGS+=("QSA_ROWCACHE_SLOTS=$ENGINE_ROWCACHE_SLOTS") ;;
       EXTRA_ENV=*) [[ $kv != *FLASH_S5_NATIVE_MM* ]] || die settings "duplicate MM switch"
-                   SERVE_SETTINGS+=("$kv FLASH_S5_NATIVE_MM=1 FLASH_S5_G4_HEADROOM=1") ;;
+                   e=" ${kv#EXTRA_ENV=} "
+                   [[ $e == *" FLASH_S5_CHUNK_TOKENS=2048 "* && ${e#*FLASH_S5_CHUNK_TOKENS=} != *FLASH_S5_CHUNK_TOKENS=* ]] ||
+                     die settings "the settings do not set FLASH_S5_CHUNK_TOKENS=2048 exactly once"
+                   e=${e/ FLASH_S5_CHUNK_TOKENS=2048 / FLASH_S5_CHUNK_TOKENS=$CHUNK_ROWS }; e=${e# }; kv="EXTRA_ENV=${e% }"
+                   [[ $kv != *FLASH_S5_COLD_NO_BLOCK_STOP* ]] || die settings "the settings carry the cold switch"
+                   [[ $CF == 0 || " ${kv#EXTRA_ENV=} " == *" FLASH_S5_APPEND_NO_BLOCK_STOP=1 "* ]] || die settings "the cold switch needs lever A"
+                   [[ $kv != *FLASH_QSA_PREFETCH_EXCLUDE_STORE_ONLY* ]] || die settings "the settings carry the prefetch fix"
+                   [[ $PF == 0 || " ${kv#EXTRA_ENV=} " == *" FLASH_S5_NEXT_LAYER_PREFETCH=1 "* ]] || die settings "the prefetch fix needs next-layer prefetch"
+                   for k in "${P1_SWITCHES[@]}"; do
+                     [[ " ${kv#EXTRA_ENV=} " != *" $k="* ]] || die settings "settings already supply $k"
+                   done
+                   [[ $kv != *FLASH_M16_* ]] || die settings "the settings carry an M16 switch"
+                   SERVE_SETTINGS+=("$kv FLASH_S5_DROP_UNUSED_PP_WEIGHTS=1 FLASH_PP_LOGIT_WITNESS=1 FLASH_HOST_EMBED=first FLASH_S5_NATIVE_MM=1 FLASH_S5_G4_HEADROOM=1 FLASH_S5_DECODE_ANATOMY_WHOLE=1 FLASH_D3_P11W=1$D3_W2_ENV") ;;
+      PP_LAYER_PARTITION=*) [[ $kv == PP_LAYER_PARTITION=24,24 ]] || die settings "the b1 settings partition is not 24,24"
+                            SERVE_SETTINGS+=("$kv") ;;   # P1: the settings' 24,24 as is (M12's 25,23 is not carried)
       MAX_MODEL_LEN=*|MAX_SEQS=*) die settings "the b1 settings set $kv (not expected)" ;;
       *) SERVE_SETTINGS+=("$kv") ;;
     esac
   done
   SERVE_SETTINGS+=("MAX_MODEL_LEN=$MAX_MODEL_LEN" "MAX_SEQS=$MAX_SEQS" "VISION=1" 'VISION_ARGS=--enable-mm-embeds --limit-mm-per-prompt {"image":0,"video":0} --mm-processor-cache-gb 0 --skip-mm-profiling')
   (( ${#SERVE_SETTINGS[@]} == ${#S5_SETTINGS[@]} + 4 )) || die settings "settings count"
-  step settings 0 "b1 S5_SETTINGS (${#S5_SETTINGS[@]}): EXTRA_ARGS host dropped, MAX_MODEL_LEN=$MAX_MODEL_LEN, MAX_SEQS=$MAX_SEQS, QSA_ROWCACHE_SLOTS=$ENGINE_ROWCACHE_SLOTS${SERVE_ROWCACHE_CHANGED:+ (CHANGED from cxfx42 6144)}"
+  step settings 0 "P1 K0, native chunk $CHUNK_ROWS rows, cold fuse $CF, M16 1110, PP_LAYER_PARTITION=24,24 (b1; M12 not carried); b1 S5_SETTINGS (${#S5_SETTINGS[@]}): EXTRA_ARGS host dropped, MAX_MODEL_LEN=$MAX_MODEL_LEN, MAX_SEQS=$MAX_SEQS, QSA_ROWCACHE_SLOTS=$ENGINE_ROWCACHE_SLOTS${SERVE_ROWCACHE_CHANGED:+ (CHANGED from cxfx42 6144)}"
 else
   [[ $(sha256sum "$PK/run-flash-stock-keyed.sh" | cut -c1-64) == "$STOCK_LAUNCHER_SHA" ]] ||
     die pins "keyed stock launcher is not ${STOCK_LAUNCHER_SHA:0:12}"
@@ -172,6 +223,9 @@ python3 -I -B "$PK/serve_readback.py" container --arm "$ARM" --container "$CONTA
   --g0-env "$PK/vision-container-env.json" --overlay "${OVERLAY#$R}" --url "$URL" --out "$OUT/readback.json" > "$OUT/readback.txt" 2>&1 ||
   fail_stop readback "effective settings readback differs: $(grep -h '^SERVE_READBACK' "$OUT/readback.txt" | cut -c1-300)"
 step readback 0 "$(grep -h '^SERVE_READBACK' "$OUT/readback.txt" | cut -c1-200)"
+python3 -I -B "$PK/serve_readback.py" m16 --log "$OUT/engine.log" --out "$OUT/m16-handshake.json" \
+  > "$OUT/m16-handshake.txt" 2>&1 || fail_stop m16 "$(grep -h '^SERVE_M16' "$OUT/m16-handshake.txt" | cut -c1-300)"
+step m16 0 "$(grep -h '^SERVE_M16' "$OUT/m16-handshake.txt" | cut -c1-240)"
 python3 -I -B "$PK/serve_vram.py" gate --arm "$ARM" --params "$PK/serve-params.env" --phase startup --out "$OUT/vram-startup.json" > "$OUT/vram-startup.txt" 2>&1 ||
   fail_stop vram-startup "$(grep -h '^SERVE_VRAM' "$OUT/vram-startup.txt" | cut -c1-300)"
 step vram-startup 0 "$(grep -h '^SERVE_VRAM' "$OUT/vram-startup.txt" | cut -c1-240)"

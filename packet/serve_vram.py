@@ -71,7 +71,8 @@ def floor_check(rows, floor):
 def gate(arm, p, phase, rows):
     floor = int(p['VRAM_FLOOR_MIB'])
     status, low = floor_check(rows, floor)
-    ref = table(p['VRAM_ENGINE_REF_MIB'] if arm == 'engine' else p.get('VRAM_STOCK_REF_MIB'))
+    # P1 build-1: the engine arm's startup reference is P1's own (VRAM_P1_REF_MIB, projected for 24,24; see serve-params.env)
+    ref = table(p['VRAM_P1_REF_MIB'] if arm == 'engine' else p.get('VRAM_STOCK_REF_MIB'))
     net = int(p['VRAM_NET_LIMIT_MIB'])
     over, per = [], {}
     if status != 'HOLD':
@@ -83,7 +84,7 @@ def gate(arm, p, phase, rows):
                 over.append('%s:%d>%d' % (g, used, budget))
     verdict = 'HOLD' if status == 'HOLD' else 'FAIL' if (status == 'FAIL' or over) else 'PASS'
     return dict(schema='serve-vram/1', arm=arm, phase=phase, verdict=verdict, floor_mib=floor, below_floor=low, over_budget=over,
-                per_gpu=per, budget_basis=('cxfx42 registered startup + %d MiB/rank' % net) if (ref and phase == 'startup') else
+                per_gpu=per, budget_basis=('P1 24,24 projected startup reference (kf 25,23 measured + M12 shift + 64; the first P1 start measures it)' + ' + %d MiB/rank' % net) if (ref and phase == 'startup') else
                 'floor only' + ('' if ref else ' (no registered startup reference for this arm)'),
                 scope='sampled nvidia-smi physical used/total; not a peak guarantee', t=time.time())
 

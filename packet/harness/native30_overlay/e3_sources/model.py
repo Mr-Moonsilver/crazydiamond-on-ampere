@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# [crazydiamond-on-ampere] MODIFIED vLLM FILE. Base: vLLM commit dc36fcce902a63eab06c1b93a5c4a5ee178a0c56,
-# [crazydiamond-on-ampere] upstream path vllm/models/qwen4_exp/nvidia/model.py. Changed by the Flash-Next engine overlay (build-6).
-# [crazydiamond-on-ampere] Apache-2.0 like the original; see NOTICE and PROVENANCE.md in the repository root.
 """Inference-only Qwen4Exp model."""
 
 from collections.abc import Iterable
@@ -10,6 +7,7 @@ from itertools import islice
 
 import torch
 from torch import nn
+from vllm.v1.flash_e3 import pp_weights as _flash_pp_weights
 
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
@@ -175,6 +173,174 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
 
 
+# --- Flash-Next K1 (GDN small rows), tmp/final-engine/k1-gdn-m1base/seam_k1.py ---
+# In captured decode graphs only, in_proj_ba runs on this decoder layer's MoE shared-experts side stream while
+# in_proj_qkvz runs on the capture stream (event fork/join). Same kernels and inputs as the stock path.
+# FLASH_GDN_BA_OVERLAP: unset or "1" = on, "0" = off.
+import hashlib as _flash_hashlib  # noqa: E402
+import inspect as _flash_inspect  # noqa: E402
+import os as _flash_os  # noqa: E402
+
+from einops import rearrange  # noqa: E402
+from vllm.logger import init_logger as _flash_init_logger  # noqa: E402
+from vllm.utils.torch_utils import _encode_layer_name  # noqa: E402
+from vllm.utils.torch_utils import aux_stream as _flash_aux_stream  # noqa: E402
+
+_flash_k1_logger = _flash_init_logger(__name__)
+# vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py and fused_moe/runner/shared_experts.py in ad067db5
+_FLASH_K1_GDN_SHA256 = "b80f8e6f3fff442fb880aebb3209c52f814f66490009f4ac4003de603576d10a"
+_FLASH_K1_SHARED_SHA256 = "d89e4c79c46f6fe61262c51f3facf102e71ce1e4eb3db67f72b6bd8470937be9"
+_flash_k1_seen: set = set()
+
+
+def _flash_gdn_ba_overlap_enabled() -> bool:
+    value = _flash_os.environ.get("FLASH_GDN_BA_OVERLAP", "1")
+    if value not in ("0", "1"):
+        raise ValueError("FLASH_GDN_BA_OVERLAP must be 0 or 1")
+    return value == "1"
+
+
+def _flash_k1_source_sha256(obj) -> str:
+    with open(_flash_inspect.getfile(obj), "rb") as handle:
+        return _flash_hashlib.sha256(handle.read()).hexdigest()
+
+
+def _flash_gdn_forward_cuda_tail(self, hidden_states, num_tokens, mixed_qkvz, ba):
+    # QwenGatedDeltaNetAttention.forward_cuda after Part 1, byte-copied from the pinned source (dedented).
+    use_fused_gdn_decode = (
+        self.enable_fused_gdn_decode
+        and hidden_states.dtype == torch.bfloat16
+        and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
+    )
+    if use_fused_gdn_decode:
+        core_attn_out = torch.zeros(
+            (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(
+            mixed_qkvz,
+            ba,
+            core_attn_out,
+            layer_name=_encode_layer_name(self.prefix),
+        )
+        output, _ = self.out_proj(core_attn_out.flatten(-2))
+        return output
+
+    if self.gqa_interleaved_layout:
+        # Qwen3-Next: unpack the interleaved GQA layout
+        query, key, value, z, b, a = self.fix_query_key_value_ordering(
+            mixed_qkvz, ba
+        )
+        query, key, value = map(
+            lambda x: rearrange(x, "l p d -> l (p d)"), (query, key, value)
+        )
+        mixed_qkv = torch.cat((query, key, value), dim=-1)
+    else:
+        # Qwen3.5: weights are already in [q, k, v, z] and [b, a] order
+        qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
+        z_size = self.value_dim // self.tp_size
+        mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
+        z = z.reshape(z.size(0), -1, self.head_v_dim)
+        b, a = self.split_ba(ba)
+
+    # ============================================================
+    # Part 2: Core Attention (Custom Op)
+    # ============================================================
+    # Note: we should not use torch.empty here like other attention backends,
+    # see discussions in https://github.com/vllm-project/vllm/pull/28182
+    core_attn_out = torch.zeros(
+        (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+        dtype=hidden_states.dtype,
+        device=hidden_states.device,
+    )
+
+    torch.ops.vllm.qwen_gdn_attention_core(
+        mixed_qkv,
+        b.contiguous(),
+        a.contiguous(),
+        core_attn_out,
+        layer_name=_encode_layer_name(self.prefix),
+    )
+
+    # ============================================================
+    # Part 3: Output Projection
+    # ============================================================
+    return self._output_projection(core_attn_out, z)
+
+
+class _FlashGdnBaOverlap:
+    """K1 ovl arm for one GDN mixer: in_proj_ba beside in_proj_qkvz, in captured graphs only."""
+
+    def __init__(self, layer, gdn):
+        self.layer = layer
+        self.gdn = gdn
+        self.stock = gdn._forward_method
+        self.owner = None
+        self.events = None
+
+    @classmethod
+    def install(cls, layer):
+        from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+
+        gdn = layer.linear_attn
+        if type(gdn) is not QwenGatedDeltaNetAttention:
+            raise RuntimeError("K1 GDN overlap: unexpected linear-attention type")
+        if (_flash_k1_source_sha256(QwenGatedDeltaNetAttention) != _FLASH_K1_GDN_SHA256
+                or _flash_k1_source_sha256(SharedExperts) != _FLASH_K1_SHARED_SHA256):
+            raise RuntimeError("K1 GDN overlap: GDN or shared-experts source differs from the pinned image")
+        if gdn._forward_method != gdn.forward_cuda:
+            return None  # not the CUDA forward (CPU/XPU/ROCm platform): stock path
+        overlap = cls(layer, gdn)
+        gdn._forward_method = overlap.forward
+        return overlap
+
+    def _side_stream(self):
+        if self.owner is None:
+            from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+
+            owners = [m for m in self.layer.mlp.modules() if type(m) is SharedExperts]
+            if len(owners) != 1:
+                raise RuntimeError("K1 GDN overlap needs exactly one SharedExperts in its decoder layer")
+            self.owner = owners[0]
+        stream = self.owner._stream
+        if stream is None or not getattr(stream, "cuda_stream", 0):
+            raise RuntimeError("K1 GDN overlap: the shared-experts side stream is disabled")
+        return stream
+
+    def forward(self, hidden_states):
+        if not torch.cuda.is_current_stream_capturing():
+            if self.events is None:
+                # Create both events outside any capture (first eager call).
+                self.events = (torch.cuda.Event(), torch.cuda.Event())
+                for event in self.events:
+                    event.record(torch.cuda.current_stream())
+            return self.stock(hidden_states)
+        side = self._side_stream()
+        main = torch.cuda.current_stream()
+        if side.cuda_stream == main.cuda_stream:
+            raise RuntimeError("K1 GDN overlap: the side stream is the capture stream")
+        if self.events is None:
+            self.events = (torch.cuda.Event(), torch.cuda.Event())
+        fork, join = self.events
+        gdn = self.gdn
+        num_tokens = hidden_states.size(0)
+        fork.record(main)
+        side.wait_event(fork)
+        with torch.cuda.stream(side):
+            ba, _ = gdn.in_proj_ba(hidden_states)
+            join.record(side)
+        mixed_qkvz, _ = gdn.in_proj_qkvz(hidden_states)
+        main.wait_event(join)
+        kind = "plain" if side.cuda_stream == _flash_aux_stream().cuda_stream else "owned"
+        if (gdn.prefix, kind) not in _flash_k1_seen:
+            _flash_k1_seen.add((gdn.prefix, kind))
+            _flash_k1_logger.info(
+                "FLASH_GDN_BA_OVERLAP layer=%s stream=%s tokens=%d", gdn.prefix, kind, num_tokens
+            )
+        return _flash_gdn_forward_cuda_tail(gdn, hidden_states, num_tokens, mixed_qkvz, ba)
+# --- end Flash-Next K1 ---
+
 class Qwen4ExpDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -274,6 +440,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
             hc_config,
             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
         )
+        if layer_type == "linear_attention" and _flash_gdn_ba_overlap_enabled():
+            _FlashGdnBaOverlap.install(self)
 
     def forward(
         self,
@@ -435,6 +603,19 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
+def _flash_input_embedding(num_embeddings: int, embedding_dim: int) -> nn.Module:
+    # Flash-Next host-embedding seam (patches/s5_engine/host_embedding_seam.py).
+    # FLASH_HOST_EMBED unset or "0" builds exactly the stock layer and never
+    # imports the host module.
+    import os
+
+    if os.environ.get("FLASH_HOST_EMBED", "0") in ("", "0"):
+        return VocabParallelEmbedding(num_embeddings, embedding_dim)
+    from vllm.v1.flash_e3.host_embedding import make_input_embedding
+
+    return make_input_embedding(num_embeddings, embedding_dim)
+
+
 class Qwen4ExpModel(nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
 
@@ -452,7 +633,10 @@ class Qwen4ExpModel(nn.Module):
             if layer_type == "full_attention"
             and getattr(config, "indexer_n_heads", None) is not None
         )
-        self.embed_tokens = VocabParallelEmbedding(self.vocab_size, config.hidden_size)
+        if _flash_pp_weights.omit(vllm_config, get_pp_group().is_first_rank):
+            self.embed_tokens = _flash_pp_weights.RemotePipelineWeight()
+        else:
+            self.embed_tokens = _flash_input_embedding(self.vocab_size, config.hidden_size)
 
         def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
             layer_idx = extract_layer_index(prefix)
@@ -797,11 +981,14 @@ class Qwen4ExpForCausalLM(
         self.model = Qwen4ExpModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
+        if _flash_pp_weights.omit(vllm_config, get_pp_group().is_last_rank):
+            self.lm_head = _flash_pp_weights.RemotePipelineWeight()
+        else:
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors

@@ -228,11 +228,11 @@
     "base_files": {
       "core/block_pool.py": "7f781378710e616624f87d95ccc7b245e1e741c85f3751268e672c2a262038e8",
       "core/scheduler.py": "4d797e5ab6c5abaa06229dd88035ceede7562f1dbe054bdf7ad59be659c04c87",
-      "core/single_type_kv_cache_manager.py": "c6b8ed3235f5db9110c44f5de0991d796a97a9aafa6cb2706df134fca18d7f18",
+      "core/single_type_kv_cache_manager.py": "c49dcf97240537443c956c249b9c0e2baf3c5c77a6afeec28eb0a2a48de2ac18",
       "model_runner_v2.py": "a49588ad1ab173b1b5b1695d28fa64da7bbfc5a13d7d32d7aaaf9781879069a2",
       "ops_qsa.py": "5a0d962022ec4e47809fa072d2b13745c84413de894048e67f10c3c10a45d51b",
       "qsa.py": "4ad6e74fe6a6d2678f3944ca4780c61c32e56680da2456869a789d12ef860c69",
-      "vision/model.py": "67a33b190c7466be079dd87a0517004959d2aec0dc8cdbdc191faccbf22ed067"
+      "vision/model.py": "a1a7712b188238c0ca2f29522ef0b65a8f17efe64181b54a7636990a7a1b518e"
     },
     "base_manifest_sha256": "eb5c797fffcb29ac1f1069573a9e2f4eb87534687a41304c5d540f791df7f0d8",
     "changed_source_pins": {
@@ -266,7 +266,7 @@
     ],
     "incremental_kv_bytes": 0,
     "preserved_submanifests": {
-      "vision/SHA256SUMS": "03b69d278b4a54a1efb75db3ffae8998be725fb25f5427a5702f6198639a47d8"
+      "vision/SHA256SUMS": "8c8b75d8821ad2db71377311226a8453778afcb426037665c596a786026a87e1"
     },
     "reference_source_pins": {
       "config/__init__.py": "56fb0cb1598d297e4f95a97e5d86dc624145d1532f5faa432b7d2834d7155bd5",
@@ -278,9 +278,9 @@
     "schema": 1,
     "status": "offline-generated; owner gates required",
     "telemetry_generator_sha256": "2c22709970bcff8123f43ee7724441cf430c17f1da02963d88d48168e80b9086",
-    "vision_manifest_sha256": "03b69d278b4a54a1efb75db3ffae8998be725fb25f5427a5702f6198639a47d8"
+    "vision_manifest_sha256": "8c8b75d8821ad2db71377311226a8453778afcb426037665c596a786026a87e1"
   },
-  "base_generation_sha256": "216c1b9e2152b145e18cf08f97cefa172685278adb3b916329c9dc06413c3366",
+  "base_generation_sha256": "822c670c45bcd49f52f72dd985699349caf14590e68042c7b9ba81f4eee4cef6",
   "base_manifest_sha256": "da561411fadbb82922eeb8eafbe9424bc9703aaf8c2030bd813743c692b641a5",
   "candidate_profile": "q18a-native-performance",
   "default_feature": "FLASH_S5_OVERLAP=0",
@@ -305,7 +305,7 @@
         },
         "generated_source_shas": {
           "activity_accounting": "3390bd7ace83abae039d7371947d79148899ae772a8ed75c6691b59aa5e9ffb3",
-          "admission_metadata": "ca6da7184c09c48e24601943d912f70c3c8d751ddecbadf50ba55d959de232e6",
+          "admission_metadata": "cc66a1cbf13132cb624213fe4761d5c95f0755f56851f075d8110557bb665cdb",
           "async_handoff": "0bf965d34f09cc3ea68de57195922c34409783b21c7893fae7882e5978e4f452",
           "attn_meta_batch": "5cc717a2e0c2fc48520dc5c0348268b51f7c81b57e223f0d151b93061717b36e",
           "attn_meta_select": "5e245383e45247d38b1fe0b720441721e3c52edb4f63387fe8bdf812eec4140e",
@@ -363,7 +363,7 @@
           "s5_startup": "fd13d13e91fbcc6f3ec99691ff559fd7f524b7f1d81c143f4e1ea5bde030d9e6",
           "scheduler_hooks": "3142fa5124dca883bb1125acbc423f5c5145f1c38a237ebd3a01b0ba04bf4841",
           "small_piece_batch": "3e2e24995c156db639c6be447274de9bc7374b9a8afdb2349781d695a6a5f9dd",
-          "sparse_history_dma": "fd758a38890ed98d91cb74fe6d9d544e3d63b304c28a663372e7f0edc5c21cac",
+          "sparse_history_dma": "060e728aa519f88fdc39a43218dd553c3dd8d18be8b5758f5d9a9657a52777c2",
           "split_bank": "f504a07ff2b56c1f9ba5ec3ea371ec0fdce51bc06a42ae9c9ea5ea8522b7c50d",
           "stage_overlap": "d4f0eb8ad0b328e2fe34a1c8434d32a13a75e3be4266f14e353d2d899b6191f3",
           "stage_progress": "e60e2ce20b0929ffb654dad6587be2ec6de57cf9c044d8ddc71022411b3d6d87",
@@ -527,10 +527,10 @@
     "cudagraph_input_sha256": "283a654aa858fce0f29b1cbd761685dfee32bc3a02de731305452ddeadafc584",
     "enabled_by": "FLASH_S5_ENGINE_OFFERS",
     "outputs": {
-      "e3_sources/async_utils.py": "f0577568ee7aa6c808bbb60316652fb043a9f6dc06333ccbfafa94b458040c51",
-      "e3_sources/cudagraph_utils.py": "24684b762098023e3bbaac2399018966903c98b9e4679075c773916b30bc77fd",
-      "e3_sources/sampler.py": "8acd8a7b33f5d4c5ba9865f5e1392fa78e3d4e7643368d48e57e78038ca6d0e4",
-      "model_runner_v2.py": "2cfb93a35382db30bb6b09d62ea787ad4058621954c6ddf97dc0d258b34fafb4"
+      "e3_sources/async_utils.py": "db92eb57f96117c502ca5a5d435ddc23e4541f378111745edd3fa6f5e1fb8a8f",
+      "e3_sources/cudagraph_utils.py": "c7ecc66d5763f0e54f0ef28ed3e11fb4a9f0a6378c47cf0139cf24c33ce70f54",
+      "e3_sources/sampler.py": "351b5d5d61d2d2ce3592895ca020785a05a008473bc793353ef09a2c153866aa",
+      "model_runner_v2.py": "f1628ed7540dac07c09585d210dac9799583f526923b0a1611f82c78260556f0"
     },
     "reference_pins": {
       "v1/worker/gpu/async_utils.py": "77e17a4570ead2be30ae9b00888cf077a3b873018c12ca0549b853bfda02c1ba",
@@ -567,6 +567,7 @@
     "e3/graph_router.py",
     "e3/green_context.py",
     "e3/handler_anatomy.py",
+    "e3/host_embedding.py",
     "e3/ingress_incremental.py",
     "e3/lane_chunk.py",
     "e3/lane_comm.py",
@@ -606,6 +607,9 @@
     "e3/native_uva.py",
     "e3/observer_runtime.py",
     "e3/operation_source.py",
+    "e3/pp_exact.py",
+    "e3/pp_value_capture.py",
+    "e3/pp_weights.py",
     "e3/probe_control.py",
     "e3/probe_control_hooks.py",
     "e3/probe_session.py",
@@ -652,7 +656,7 @@
       "e3-e2-startup": "08c0efde0b7a133b553ad2a40d44c44fec44066d0cc53d3fc3509ebeb7335918"
     }
   },
-  "implementation_review_sha256": "7b67b50d6094c6d61407de7ee33be01237e3e4f93d5a68d6bb554f3cc41e4d3d",
+  "implementation_review_sha256": "126c59577bc9c4fd7cccae6e8fd318bff33605714dfb383f520b62117d8f2333",
   "incremental_kv_bytes": 0,
   "installed_settings": {
     "FLASH_S5_ACK_TIMEOUT_S": "30.0",
@@ -721,7 +725,7 @@
     "stock_forward_fallback_hidden": false
   },
   "package_identity_basis": "runtime payload excluding generation/readiness/manifest",
-  "package_sha256": "00a28ab03918e8ca199e864dcd34a741cd2a730e628a17d5b57da0dc593daa88",
+  "package_sha256": "53bf9b8058b5b7b3887e4b7b4dda7a0ff9952de4e949f6e96540610ff5e13c5c",
   "qualification_pending": [
     "row1 byte oracle",
     "rule4 same-instrument numerics",

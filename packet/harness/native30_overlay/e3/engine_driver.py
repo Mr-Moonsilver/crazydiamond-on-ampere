@@ -998,6 +998,8 @@ class NativeProgress:
     def gap(self, event, fields):
         """Bounded owner-clock receipts outside chunk recording too; never drive work."""
         try:
+            from .fresh_disc import gap
+            gap(self.driver, event, fields)
             self.gap_lines += 1
             if self.gap_lines > self.GAP_LIMIT:
                 self.gap_dropped += 1
@@ -3792,15 +3794,39 @@ class NativeSegmentDriver:
         if why is not None:
             self.o3_counters['full'][why] = self.o3_counters['full'].get(why, 0) + 1
             return False
-        if self._retained is not None or self.tx is not None or self.controller.active:
+        peer = None
+        if self.controller.active and getattr(self.controller, 'b2_terminal', False):
+            peer = self._b2_handoff_peer(transaction, admission)
+        if self._retained is not None or self.tx is not None or (self.controller.active and peer is None):
             self.o3_counters['full']['driver-owned'] = self.o3_counters['full'].get('driver-owned', 0) + 1
+            return False
+        if self.b1_fast and self._o3_handback is not None:
+            # B1: an earlier kept row is still pending; o3 keeps one row at a time, this one returns FULL as today.
+            self.o3_counters['full']['b1-pending'] = self.o3_counters['full'].get('b1-pending', 0) + 1
+            return False
+        peer_record = self.controller.parked if peer is not None else None
+        offer = getattr(peer_record, 'b2_window', None)
+        if offer and not policy.b2_commit_ready(peer_record, offer[1]):
+            self.o3_counters['full']['b2-recheck'] = self.o3_counters['full'].get('b2-recheck', 0) + 1
             return False
         self._o3_handback = dict(request_uid=transaction.request_uid,
                                  request_generation=transaction.request_generation,
                                  route_generation=self.route_generation, transaction=transaction.txn_seq)
+        if peer is not None:
+            self._o3_handback['b2_request'], self._o3_handback['b2_peer'] = peer
         self.o3_counters['kept'] += 1
         intent = self._admission_intent
-        if intent is not None:
+        if offer and offer[1] == 'outside':
+            if offer[2] != transaction or peer != (policy._request(), peer_record.transaction):
+                raise DriverError('outside successor transaction does not match its predecessor')
+            policy._b2_outside_promote(peer_record, peer[0], cancelled=False)
+        elif offer:
+            y, path, predecessor, reserved_intent = offer
+            if (y is not self._yield or predecessor != transaction or intent != reserved_intent
+                    or not policy.bound_intent(intent) or peer != (y['append'], peer_record.transaction)):
+                raise DriverError('window successor lost its admission owner')
+            policy.b2_commit_window(peer_record, path)
+        elif intent is not None:
             # The run is over: no chunk of it, and nothing for the next selection, may park under this intent.
             self._admission_intent = None
             self._record('admission_disarmed', phase=intent['phase'], seq=intent['seq'],
@@ -3812,13 +3838,46 @@ class NativeSegmentDriver:
     def o3_handback_uid(self):
         return None if self._o3_handback is None else self._o3_handback['request_uid']
 
+    # B1 (FLASH_S5_YIELD_FAST_HANDBACK; b1_fast is set by native_auto_arm.b1_install, default False) --------------------
+    b1_fast = False
+
+    def _b1_pending(self):
+        return getattr(getattr(self, 'auto_arm', None), 'b1_pending', None)
+
+    def _b1_beside(self, h):
+        """B1: the kept row may run beside another request's native chunk or retained row (never its own)."""
+        if 'b2_peer' in h:
+            peer = h['b2_peer']
+            return (self.tx is None or self.tx == peer) and (
+                self._retained is None or self._retained['transaction'] == peer)
+        p = self._b1_pending()
+        if p is None or p['uid'] != h['request_uid']:
+            return False
+        tx_uid = None if self.tx is None else self.tx.request_uid
+        kept = self._retained
+        row_uid = None if kept is None else kept['transaction'].request_uid
+        return h['request_uid'] not in (tx_uid, row_uid)
+
+    def _b1_extra(self):
+        """B1: the yield gate counts the pending row's slot while stock has not scheduled it yet (it joins running)."""
+        p = self._b1_pending()
+        running = getattr(self.scheduler, 'running', ())
+        return {'extra': 1} if p is not None and all(r is not p['request'] for r in running) else {}
+
+    def append_yield_note_b1_served(self):
+        """B1: the kept row's first token was sampled after the arm (today's tail counts it before the re-entry)."""
+        self.append_yield_counters['handbacks_served'] += 1
+
     def o3_handback_permits(self, request, kind):
         """The positive-frontier seam under split: True only for the kept run's own one-row handback, unscheduled, on the
         route generation it was kept on, with no native chunk or row owned."""
         h = self._o3_handback
         try:
             ok = (h is not None and kind == 'positive-frontier' and self._split_ready
-                  and self.route_generation == h['route_generation'] and self.tx is None and self._retained is None
+                  and self.route_generation == h['route_generation']
+                  and (self.tx is None and self._retained is None or self.b1_fast and self._b1_beside(h))
+                  and ('b2_request' not in h or (request is h['b2_request']
+                       and self.scheduler.requests.get(h['request_uid']) is request))
                   and getattr(request, 'request_id', None) == h['request_uid']
                   and request.num_output_tokens == 0
                   and request.num_tokens - request.num_computed_tokens == 1)
@@ -4024,7 +4083,8 @@ class NativeSegmentDriver:
     def append_yield_is_append(self, request):
         """True only for the short request of the yield running now, in its append phase."""
         y = self._yield
-        return y is not None and y['phase'] == 'append' and y['append'] is request
+        return y is not None and y['phase'] == 'append' and (
+            y['append'] is request or getattr(self, '_b2_window_append', None) is request)
 
     def append_yield_target_lost(self, phase):
         """The target left the waiting queues before its admission.
@@ -4199,7 +4259,7 @@ class NativeSegmentDriver:
     def append_yield_check_blocks(self, request, written):
         """The yielded request must never write a block the bulk holds."""
         y = self._yield
-        if y is None or request is not y['append']:
+        if y is None or (request is not y['append'] and request is not getattr(self, '_b2_window_append', None)):
             return
         manager = self.scheduler.kv_cache_manager
         try:
@@ -4380,6 +4440,9 @@ class NativeSegmentDriver:
             why = ('abort' if y.get('append_aborted') else 'skip' if y.get('handback_skipped')
                    else 'expiry' if y.get('handback_expired') else None if y.get('handback_served')
                    else 'abort' if left else 'unsampled')
+            if (why == 'unsampled' and self.b1_fast and self._split_ready
+                    and (self._b1_pending() or {}).get('request') is y['append']):
+                why = None                           # B1: the kept row is pending on split; it is served beside the arm
             if why is not None:
                 w['end'], w['not_served'] = 'not-served', why
                 c.yield_window_not_served(why)
@@ -4397,7 +4460,8 @@ class NativeSegmentDriver:
             if scan is None or scan[0] != y['key']:
                 scan = self._yield_scan = (y['key'], set())
             candidate = c.append_yield_candidate(self.scheduler, y['bulk'], getattr(policy, 'decode_counts', None),
-                                                 exclude=refused, seen=scan[1])
+                                                 exclude=refused, seen=scan[1],
+                                                 **(self._b1_extra() if self.b1_fast else {}))
             if candidate is None:
                 w['end'] = 'none-waiting'
                 return None
@@ -4425,7 +4489,9 @@ class NativeSegmentDriver:
         try:
             policy = getattr(self, 'auto_arm', None)
             counts = getattr(policy, 'decode_counts', None)
-            if fix:
+            if fix and self.b1_fast and self._b1_extra():
+                held = self._b1_fixed_held(candidate, policy, counts)
+            elif fix:
                 held = self._yield_window_fixed_held(candidate, policy, counts)
             else:
                 held = self.controller.append_yield_still_held(self.scheduler, candidate, counts)
@@ -4473,6 +4539,24 @@ class NativeSegmentDriver:
         else:
             own = c._environment_refuses(self.scheduler)
             held = c.append_yield_still_held(self.scheduler, candidate, counts, pause_state=restored)
+            if held and own:
+                n['own_pause_passed'] += 1
+        if not held:
+            n['still_refused'] += 1
+        return held
+
+    def _b1_fixed_held(self, candidate, policy, counts):
+        """B1: _yield_window_fixed_held with the pending kept row's slot counted (it joins running once stock takes it)."""
+        c = self.controller
+        n = c.yield_window_fix_counts
+        n['begins'] += 1
+        restored = getattr(policy, 'old_pause', None)
+        extra = self._b1_extra()
+        if restored is None:
+            held = c.append_yield_still_held(self.scheduler, candidate, counts, **extra)
+        else:
+            own = c._environment_refuses(self.scheduler)
+            held = c.append_yield_still_held(self.scheduler, candidate, counts, pause_state=restored, **extra)
             if held and own:
                 n['own_pause_passed'] += 1
         if not held:
@@ -4774,6 +4858,9 @@ class NativeSegmentDriver:
             # Arming a new phase cannot silently abandon a row the workers
             # still own for the previous request.
             raise DriverError('native-admission-arm-with-retained-request-row')
+        return self._publish_admission_intent(phase, policy if auto else None)
+
+    def _publish_admission_intent(self, phase, policy):
         self._admission_seq += 1
         intent = {'schema': 1,
                   'owner': 'engine-core',
@@ -4784,7 +4871,7 @@ class NativeSegmentDriver:
                   'armed': True,
                   'seq': self._admission_seq,
                   'armed_ns': int(self._monotonic_ns())}
-        if auto:
+        if policy is not None:
             intent.update(origin='auto-arm', selection_seq=policy.selection_seq,
                           request_uid=policy._request().request_id)
         self._admission_intent = intent

@@ -280,6 +280,139 @@ def check_empty(runner, output):
             raise DecodeProbeInvalidated('empty batch invalidates split interval')
 
 
+def check_green_verify(runner, output, desc, state, owners, tokens):
+    """Admit only a scheduler-owned mixed MTP-1 verify on its retained generation."""
+    widths = output.num_scheduled_tokens
+    drafts = output.scheduled_spec_decode_tokens
+    marker = output._flash_w2_decode
+    router = _router(runner)
+    ids = tuple(state.req_ids)
+    marked = getattr(output, '_flash_w2_padded_tails', ())
+    released = os.environ.get('FLASH_D3_W2R_RELEASED') == '1'
+    # The scheduler pads a final prompt row with one invalid draft. Verify the worker frontier independently.
+    prefills = tuple(zip(ids, state.is_prefilling_np, state.num_computed_prefill_tokens_np,
+                         state.prefill_len_np, strict=True))
+    padded = {u for u, p, done, end in prefills if p and done + 1 == end
+              and widths.get(u) == 2 and drafts.get(u) == [-1]}
+    if (os.environ.get('FLASH_D3_GREEN_EAGER') != '1'
+            or not _native_decode(router) or _transaction(output, router) is not None
+            or not getattr(runner, '_w2_dispatch', None) or marker[2] != 'SPLIT'
+            or runner.dp_size != 1 or runner.decode_query_len != 2
+            or not 1 <= owners <= 8 or len(widths) != len(ids) or len(ids) != owners
+            or set(ids) != set(widths) or not (
+                set(widths.values()) == {1, 2} or
+                (released and (set(widths.values()) == {1} or (padded and set(widths.values()) == {2}))))
+            or set(marked) != padded or len(marked) != len(padded) or (padded and not released)
+            or sum(widths.values()) != tokens or desc.num_tokens != tokens
+            or tuple(state.num_scheduled_tokens) != tuple(widths[u] for u in ids)
+            or any(len(drafts.get(u, ())) != widths[u]-1 for u in ids)
+            or any(p and (done + 1 != end or (widths[u] != 1 and u not in padded))
+                   for u, p, done, end in prefills)
+            or desc.cg_mode.name != 'NONE' or desc.num_reqs != owners or desc.uniform_token_count is not None
+            or desc.num_active_loras or desc.num_ubatches != 1):
+        raise GraphRoutingError('retained eager verify shape or owner differs')
+    router.green_eager_bank(marker[0], output._flash_green_generation)
+    runner._w2_dispatch['green_generation'] = output._flash_green_generation
+    if padded:
+        runner._w2_dispatch['padded_tail_owners'] = len(padded)
+
+
+def green_target(runner, output, batch, model_inputs):
+    row = runner._w2_dispatch
+    if runner.is_last_pp_rank and getattr(runner, '_green_eager_batch', None) is not None:
+        raise GraphRoutingError('retained eager draft for previous execute is outstanding')
+    if tuple(output.num_scheduled_tokens[u] for u in batch.req_ids) != tuple(batch.num_scheduled_tokens):
+        raise GraphRoutingError('retained eager target owner order differs')
+    router = _router(runner)
+    bank = router.green_eager_bank(row['epoch'], row['green_generation'])
+    physical = runner._flash_s5_split_bank
+    with physical.capture_streams.eager():
+        result = router.green_eager_target(bank, physical.record_completion_event, lambda:
+            w2_host(runner, 'target_eager', runner.model, **model_inputs))
+    if runner.is_last_pp_rank:
+        runner._green_eager_batch = batch
+    return result
+
+
+def green_propose(runner, fn, batch, *args, **kwargs):
+    row = runner._w2_dispatch
+    router = _router(runner)
+    bank = router.green_eager_bank(row['epoch'], row['green_generation'])
+    physical = runner._flash_s5_split_bank
+    if (getattr(runner, '_green_eager_batch', None) is not batch
+            or (batch.num_reqs, batch.num_tokens, batch.num_tokens_after_padding)
+                != (row['owners'], row['tokens'], row['tokens'])
+            or runner.speculator.prefill_cudagraph_manager is not physical.draft_managers[1]):
+        raise GraphRoutingError('retained eager drafter batch or bank differs')
+    runner._green_eager_batch = None
+    runner._green_draft_shape = (batch.num_reqs, batch.num_tokens)
+    try:
+        with physical.draft_streams.eager():
+            result = fn(batch, *args, **kwargs)
+        if runner._green_draft_shape is not None:
+            raise GraphRoutingError('retained eager draft dispatch missing')
+        row['draft_eager'] = True
+        return result
+    except BaseException:
+        router._quarantine_bank(bank, 'retained eager draft incomplete')
+        raise
+    finally:
+        runner._green_draft_shape = None
+
+def note_w2_dispatch(runner, output, desc, owners, tokens):
+    """The engine marks measured steps before the all-worker execute RPC."""
+    if not hasattr(runner, '_w2_dispatch'):
+        return
+    marker = getattr(output, '_flash_w2_decode', None)
+    runner._w2_dispatch = None
+    if marker is None:
+        return
+    epoch, seq, bank = marker
+    router = _router(runner)
+    actual = 'FULL' if router.current_mode == 'ordinary' else 'SPLIT'
+    if bank != actual:
+        raise GraphRoutingError('W2 scheduler and worker route disagree')
+    runner._w2_dispatch = dict(epoch=epoch, seq=seq, bank=actual,
+                               rank=router.handle.worker_rank, owners=owners, tokens=tokens,
+                               target=desc.cg_mode.name, uniform=desc.uniform_token_count, host_ns={})
+
+
+def w2_host(runner, op, function, *args, **kwargs):
+    row = getattr(runner, '_w2_dispatch', None)
+    if row is None:
+        return function(*args, **kwargs)
+    import json
+    import time
+    import logging
+    started = time.monotonic_ns()
+    if op == 'propose' and 'green_generation' in row:
+        result = green_propose(runner, function, *args, **kwargs)
+    else:
+        result = function(*args, **kwargs)
+    if op in row['host_ns']:
+        raise GraphRoutingError('duplicate W2 phase on one worker')
+    row['host_ns'][op] = time.monotonic_ns() - started
+    if op in ('pp_receive', 'pp_send'):
+        logging.getLogger('vllm.v1.flash_e3').info('MTP1_DECODE_WORKER %s', json.dumps(row))
+        runner._w2_dispatch = None
+    return result
+
+
+
+
+def w2_execute(runner, execute, stock, output, *args):
+    marker = getattr(output, '_flash_w2_decode', None)
+    if marker is None:
+        return execute(runner, stock, output, *args)
+    import time
+    start = time.monotonic_ns()
+    result = execute(runner, stock, output, *args)
+    receipt = runner._w2_dispatch
+    if receipt is None or (receipt['epoch'], receipt['seq'], receipt['bank']) != marker:
+        raise GraphRoutingError('scheduled W2 step missed worker dispatch')
+    receipt['host_ns']['execute'] = time.monotonic_ns() - start
+    return result
+
 def check_route(runner, scheduler_output, batch_desc,
                 num_reqs, num_tokens, uniform_tokens, batch_state=None):
     """Query the route before the engine commits to a graph dispatch."""
@@ -288,6 +421,7 @@ def check_route(runner, scheduler_output, batch_desc,
         return None
     if batch_desc is None:
         raise GraphRoutingError("router dispatch requires a descriptor")
+    note_w2_dispatch(runner, scheduler_output, batch_desc, num_reqs, num_tokens)
     if isinstance(router, DecodeProbeRouter):
         probe = _probe(runner)
         if probe is None:
@@ -307,6 +441,8 @@ def check_route(runner, scheduler_output, batch_desc,
         descriptor = _descriptor(batch_desc, num_reqs, num_tokens, uniform_tokens)
         # A zero-token descriptor is a declared no-op: the stock engine returns
         # before dispatch, so no bank is touched and no watermark moves.
+        if hasattr(scheduler_output, '_flash_green_generation'):
+            return check_green_verify(runner, scheduler_output, batch_desc, batch_state, num_reqs, num_tokens)
         return router.native_decode_route(descriptor)
     if type(transaction) is not TransactionId:
         raise GraphRoutingError('scheduler output carries an invalid E3 transaction')
@@ -328,6 +464,10 @@ def check_route(runner, scheduler_output, batch_desc,
 
 
 def replay_fullgraph(runner, scheduler_output, batch_desc, stock):
+    return w2_host(runner, 'target_replay', _replay_fullgraph, runner, scheduler_output, batch_desc, stock)
+
+
+def _replay_fullgraph(runner, scheduler_output, batch_desc, stock):
     """Replay the split bank, or run exactly the stock FULL call."""
     router = _router(runner)
     if router is None:
@@ -389,6 +529,27 @@ def replay_fullgraph(runner, scheduler_output, batch_desc, stock):
     return result.output
 
 
+
+def captured_verify_counts(runner, router):
+    """Prove every owner count against captured objects, including stock padding."""
+    manager = runner.cudagraph_manager
+    bank = router.banks.get('decode-split')
+    full, split = [], []
+    for owners in range(1, 9):
+        local = manager.dispatch(owners, 2 * owners, 2, 0, max_query_len=2)
+        descriptor = ExecutionDescriptor.from_vllm(local)
+        if (descriptor.cg_mode != 'full' or descriptor.uniform_token_count != 2
+                or descriptor.num_reqs is None or descriptor.num_reqs < owners
+                or descriptor.num_tokens != 2 * descriptor.num_reqs
+                or manager.graphs.get(local) is None):
+            continue
+        full.append(owners)
+        if bank is not None and bank.graph_for(
+                descriptor, storage_epoch=router.handle.storage_epoch,
+                worker_rank=router.handle.worker_rank) is not None:
+            split.append(owners)
+    return tuple(full), tuple(split)
+
 def capture_banks(runner, *, profile_only=False):
     """Capture the declared split bank after the ordinary engine capture."""
     if profile_only and _probe_enabled():
@@ -433,6 +594,17 @@ def capture_banks(runner, *, profile_only=False):
         # Fund the extra lane before capture_model locks the workspace manager.
         private.prepare_workspace()
     router.capture_at_startup()
+    if (not profile_only and _native_decode(router)
+            and getattr(runner.vllm_config, 'speculative_config', None) is not None):
+        from . import spec_caps
+        if (spec_caps.spec_shape(runner.vllm_config) == ('mtp', 1)
+                and runner.decode_query_len == 2 and runner.max_num_reqs == 8):
+            full, split = captured_verify_counts(runner, router)
+            if len(full) == 8:
+                spec_caps.provide('verify-dql2-full', max_owners=8, max_tokens=16)
+            if len(full) == len(split) == 8 and os.environ.get('FLASH_D3_W2_DECODE') == '1':
+                spec_caps.provide('verify-dql2-split', max_owners=8, max_tokens=16)
+            runner._w2_dispatch = None
     runner._flash_e3_graph_captured = True
     return router
 

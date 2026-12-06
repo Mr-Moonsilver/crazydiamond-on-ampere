@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# [crazydiamond-on-ampere] MODIFIED vLLM FILE. Base: vLLM commit dc36fcce902a63eab06c1b93a5c4a5ee178a0c56,
-# [crazydiamond-on-ampere] upstream path vllm/models/qwen4_exp/nvidia/qsa.py. Changed by the Flash-Next engine overlay (build-6).
-# [crazydiamond-on-ampere] Apache-2.0 like the original; see NOTICE and PROVENANCE.md in the repository root.
 """NVIDIA QSA owner with Triton kernels."""
 
 from __future__ import annotations
@@ -343,6 +340,15 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             row_owner[rows:].fill_(-1)
             tags[rows:].fill_(-1)
             row_map[:num_reqs].copy_(torch.where(active, row, torch.full_like(row, -1)).to(torch.int32))
+            if hasattr(layer, "_d3_qsa_stats"):
+                from .ops.qsa import _d3_invalidate
+                seq_lens, starts = attn_metadata.seq_lens, attn_metadata.query_start_loc
+                slots = tags.shape[1]
+                _d3_invalidate[(num_reqs, (slots + 255) // 256)](
+                    tags, row_map, seq_lens, starts, layer._d3_qsa_stats,
+                    SLOTS=slots, ROWS=rows, TILE=256, VERIFY=not use_prefill_config,
+                )
+                rowcache = (*rowcache, seq_lens, starts, layer._d3_qsa_stats)
             if os.environ.get("QSA_ROWCACHE_DEBUG") and layer.layer_name.split(".")[-3] == "3":
                 dbg = getattr(layer, "_qsa_dbg_steps", 0)
                 if dbg < 40:
@@ -511,6 +517,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
 
         self.layer_name = f"{prefix}.attn"
+        if vllm_config.speculative_config is not None:
+            self._d3_qsa_layer = layer_id
         self.attn_type = AttentionType.DECODER
         self.kv_cache_dtype = cache_config.cache_dtype
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
@@ -651,6 +659,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 torch.full((1024,), -1, dtype=torch.int32, device=dev),             # batch index -> row
                 torch.zeros(1, dtype=torch.int64, device=dev),                      # step counter
             )
+            if hasattr(self, "_d3_qsa_layer"):
+                self._d3_qsa_stats = torch.zeros(3, dtype=torch.int64, device=dev)
             # Request identity for the row cache: the model runner (gpu_model_runner patch) writes a
             # unique id per live request, in batch order, into this per-process buffer every step.
             # Fixed address, so graphs replay with the current ids.

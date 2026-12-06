@@ -451,6 +451,11 @@ class QsaLayerDriver:
         phase.started_ns = self.clock()
         self.phases[layer_idx] = phase
         self.records.append(('pre', layer_idx))
+        if getattr(getattr(operation, 'device', None), 'native_m16_residual_drop', False) is True:
+            # M16 (b): the layer pre has read the lane's previous HC state; the phase holds the new one and
+            # _tail's result replaces the lane's (model_hooks.LaneForward.layer).  A failure from here on is a
+            # partial submission that quarantines the chunk; nothing re-runs this layer from the lane state.
+            lane.hidden_states = lane.block_output = lane.injection = None
         return None
 
     def _bucket(self, lane, phase):
@@ -526,6 +531,8 @@ class QsaLayerDriver:
         self.operation.boundary_evidence(phase.attn_state['attn_output'])
         attn_out = attn._flash_e3_attention_post(phase.attn_state)
         self.operation.end_layer(attn.layer_name)
+        if getattr(self.operation, 'layer_release', False) is True:
+            phase.attn_state = None     # M16 (a): q/k/v/gate/out/projected_qk are read; free before the MoE step
         if (getattr(self.operation, 'prefetch_enabled', False)
                 and getattr(phase.grant, 'fused', False) is True):
             # The last arena consumer precedes intervening model/indexer work on this same native stream.

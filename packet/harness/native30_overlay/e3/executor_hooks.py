@@ -1062,6 +1062,8 @@ def park_prefill(engine, scheduler_output):
     if steps is not None:
         # Held-g R5: scheduler.schedule returned (an empty batch or tokens).
         steps.scheduled(scheduler_output)
+    from .fresh_disc import stamp
+    stamp(engine, scheduler_output)
     parked = driver.park(scheduler_output)
     return parked is not None and parked is not False
 
@@ -1258,6 +1260,9 @@ def before_abort(engine, request_ids):
             # Native driver: abort may target a begun transaction or a chunk
             # that is only parked in the admission controller.
             ids = tuple(request_ids)
+            if (getattr(driver.controller, 'b2_terminal', False)
+                    and driver.abort_terminal_peer(ids)):
+                return None
             transaction = driver.tx
             if transaction is None and driver.controller.active:
                 transaction = driver.controller.admission().transaction

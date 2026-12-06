@@ -112,14 +112,23 @@ class GdnBatch:
         self.stock = stock                  # the class function, called with the instance
         self.batched = 0
         self.fallback = dict.fromkeys(REASONS, 0)
+        self.spec = None                    # D3 P4-B: attn_meta_spec.SpecBatch when FLASH_ATTN_META_GDN_SPEC=1
 
     def counters(self):
-        return dict(schema=SCHEMA, batched=self.batched, fallback=dict(self.fallback))
+        out = dict(schema=SCHEMA, batched=self.batched, fallback=dict(self.fallback))
+        if self.spec is not None:           # D3 P4-B (phaseb seam_p4b_attn_meta_batch.py)
+            out['spec'] = self.spec.counters()
+        return out
 
     def __call__(self, input_batch, cudagraph_mode, block_tables, slot_mappings, attn_groups, kv_cache_config,
                  for_capture=False, ubatch_idx=0):
         mstate = self.mstate
         ids, reason = eligible_groups(mstate, input_batch, cudagraph_mode, attn_groups, for_capture, ubatch_idx)
+        if ids is None and reason == 'spec' and self.spec is not None:     # D3 P4-B
+            out = self.spec(input_batch, cudagraph_mode, block_tables, slot_mappings, attn_groups,
+                            kv_cache_config, for_capture=for_capture, ubatch_idx=ubatch_idx)
+            if out is not None:
+                return out
         if ids is not None and len({block_tables[i].shape[1] for i in ids}) != 1:
             ids, reason = None, 'width'
         if ids is None:
@@ -176,7 +185,7 @@ def batched_prepare_attn(stock, mstate, input_batch, cudagraph_mode, block_table
     return out
 
 
-def install(runner, *, env=None):
+def install(runner, *, env=None, spec_env=None):
     """Set the batched prepare_attn on this runner's model state (instance attribute), or nothing when off."""
     if not enabled(env):
         return None
@@ -191,6 +200,8 @@ def install(runner, *, env=None):
     if 'prepare_attn' in vars(mstate):
         raise AttnMetaBatchError('model state already carries an instance prepare_attn (install this first)')
     batch = GdnBatch(mstate, MambaHybridModelState.prepare_attn)
+    from . import attn_meta_spec            # D3 P4-B: None unless FLASH_ATTN_META_GDN_SPEC=1
+    batch.spec = attn_meta_spec.make(mstate, MambaHybridModelState.prepare_attn, env=spec_env)
     setattr(mstate, _MARK, batch)
     mstate.prepare_attn = batch
     return batch

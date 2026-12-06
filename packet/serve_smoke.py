@@ -95,7 +95,7 @@ def filler(n_words, seed):
     return ' '.join(rng.choice(WORDS) for _ in range(n_words))
 
 
-# messages / stream (b packet, 15 Nov; <review-group>'s rule): the model thinks by default, and a 32-token /v1/messages reply was all
+# messages / stream (b packet, 15 Nov; steering's rule): the model thinks by default, and a 32-token /v1/messages reply was all
 # thinking on the box (text '' -> FAIL).  The body now disables thinking the way chat_body does (chat_template_kwargs
 # enable_thinking False; whether vLLM's /v1/messages honours it is unverified offline, its protocol module is not in the hub
 # reference) AND asks for 512 tokens.  The pass condition is unchanged: non-empty TEXT.  A thinking-only reply FAILS.
@@ -140,7 +140,7 @@ def parse_sse(raw):
 
 
 def reply_ok(text):
-    """<review-group>'s rule: only non-empty text passes (thinking never stands in for it)."""
+    """Steering's rule: only non-empty text passes (thinking never stands in for it)."""
     return bool(text.strip())
 
 
@@ -260,10 +260,15 @@ def main(argv=None):
             time.sleep(2)
         b, e = (before or {}).get('native_admitted'), (after or {}).get('native_admitted')
         engaged = type(b) is int and type(e) is int and e > b
+        # D3 (seam_serve.py): under a speculative config no admission is possible; the engine's own gate-config
+        # decline counter shows the turn reached the lane's gate and went to stock there
+        gb, ge = (before or {}).get('decline_gate_config_turns'), (after or {}).get('decline_gate_config_turns')
+        gated = type(b) is int and e == b and type(gb) is int and type(ge) is int and ge > gb
         held = bool(after) and after.get('route') == 'full' and after.get('auto_arm_manual_owned') is False
-        check('lane', code == 200 and engaged and held,
-              'http %s %.1fs prompt_tokens=%s native_admitted %s -> %s route=%s manual_owned=%s refused=%s' % (
-                  code, dt, (usage or {}).get('prompt_tokens'), b, e, (after or {}).get('route'),
+        check('lane', code == 200 and (engaged or gated) and held,
+              'http %s %.1fs prompt_tokens=%s native_admitted %s -> %s%s route=%s manual_owned=%s refused=%s' % (
+                  code, dt, (usage or {}).get('prompt_tokens'), b, e,
+                  ' spec-gated (gate-config turns %s -> %s)' % (gb, ge) if gated else '', (after or {}).get('route'),
                   (after or {}).get('auto_arm_manual_owned'), (after or {}).get('native_refused')))
         results['lane']['before'], results['lane']['after'] = before, after
     hard = list(fails)

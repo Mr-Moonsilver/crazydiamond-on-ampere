@@ -8,6 +8,8 @@ immutable; pointers' advancing pointees are not mislabelled immutable bank data.
 """
 import ctypes
 
+from .e3_types import PAGE_TOKENS
+
 MAX_SNAPSHOT_BYTES = 2 * 1024**3  # per worker; exact required bytes checked first
 MAX_GRAPH_BYTES = 16 * 1024**2
 CHUNK_BYTES = 1024**2
@@ -62,15 +64,15 @@ class PrefixSources:
             require(len(groups) == 1, 'prefix-layer-group-ambiguous')
             group = groups[0]
             require(host.device.type == 'cpu' and host.dtype == torch.bfloat16
-                    and tuple(host.shape[1:]) == (1,4048,512) and host.is_contiguous(),
+                    and tuple(host.shape[1:]) == (1,PAGE_TOKENS,512) and host.is_contiguous(),
                     'prefix-host-layout-unsupported')
-            require(runner.block_tables.block_sizes[group] == 4048
+            require(runner.block_tables.block_sizes[group] == PAGE_TOKENS
                     and runner.block_tables.blocks_per_kv_block[group] == 1,
                     'prefix-page-layout-unsupported')
             if group not in self.tables:
                 rows = {}
                 for slot,n in self.prompts.items():
-                    count=(n+4047)//4048
+                    count=(n+PAGE_TOKENS-1)//PAGE_TOKENS
                     require(int(runner.block_tables.num_blocks.np[group,slot]) >= count,
                             'prefix-table-incomplete')
                     row=runner.block_tables.block_tables[group].gpu[slot,:count].cpu().tolist()
@@ -81,7 +83,7 @@ class PrefixSources:
             coverage={}
             for slot,row in self.tables[group].items():
                 for j,physical in enumerate(row):
-                    coverage[physical]=max(coverage.get(physical,0),min(4048,self.prompts[slot]-j*4048))
+                    coverage[physical]=max(coverage.get(physical,0),min(PAGE_TOKENS,self.prompts[slot]-j*PAGE_TOKENS))
             self.layers[name]=(layer,host,group)
             self.coverage[name]=coverage
         require(len(self.layers)==6, 'prefix-six-local-histories-required')
