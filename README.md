@@ -1,6 +1,6 @@
 # crazydiamond-on-ampere (`flash-next-v2`)
 
-Zero-patch vLLM plugin and CUDA green-context prefill lane serving **Qwen3.8-Flash-Next (W4A16 AutoRound)** at **8 × 200k context** on **4 × RTX 3090 (96 GB VRAM)** — up to **~2,000 agent turns/h**, **~6,700 tok/s** background prefill, and **>800 tok/s** peak aggregate decode with **MTP-2** and **HiSparse host-RAM KV**.
+Zero-patch vLLM plugin and CUDA green-context prefill lane for a **custom 4 × RTX 3090 config (96 GB VRAM)** — serving **Qwen3.8-Flash-Next (W4A16 AutoRound)** at **8 × 200k context**, up to **~2,000 agent turns/h**, **~6,700 tok/s** background prefill, and **>800 tok/s** peak aggregate decode with **MTP-2** and **HiSparse host-RAM KV**.
 
 ---
 
