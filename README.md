@@ -16,7 +16,7 @@ Measured on **4 × RTX 3090** (`TP2 × PP2`, `EP2`, one card PCIe x8), **Intel/Q
 | **3 + 1** | 3 decoders + 1 concurrent `64k` prefill | **~304 tok/s** | **99–103 tok/s** | **6,750 tok/s** lane (`9.5 s` long TTFT) | `30 ms` / `37–42 ms` | Max decoder gap `87 ms` |
 | **6** | Live production batch (avg `3.4k` in / `368` out) | **365 avg / 555 peak** | **~61–93 tok/s** | **3,364 tok/s** eff. (`0.93 s` TTFT p50) | `24 ms` p50 | `3,570 req/h`, MTP `2.36×` |
 | **7–8** | Live mixed production (KV `63–69%`) | **469–513 tok/s** | **~62–73 tok/s** | Mixed text + vision | — | MTP `2.30–2.48×` |
-| **8** | 8-agent coding replay (`60k–195k` ctx, `0.5k–5k` appends) | **316–336 tok/s** *(incl. think)* | **71–73 tok/s** *(p50)* | Append **1.90 s** p50 / **3.08 s** p95 | `29 ms` / `349 ms` | **1,893–2,008 turns/h**, `99.4%` prefix hit |
+| **8 agents** *(~4–5 active)* | Coding replay (`60k–195k` ctx, `0.5k–5k` appends, `1–5 s` tool think) | **316–336 tok/s** *(sustained; 534 peak)* | **71–73 tok/s** *(p50 active)* | Append **1.90 s** p50 / **3.08 s** p95 | `29 ms` / `349 ms` | **1,893–2,008 turns/h**, `99.4%` prefix hit |
 | **8** | `8 × 200k` max-context hold (`168k` in + `32k` out) | **814 tok/s** *(synth)* / **584–699** *(ramp)* | **102 tok/s** *(73–87 ramp)* | **~6,200 tok/s** per `168k` stream (`~27 s`) | `0` preemptions | MTP `2.63×` synth; `41–46 tok/s/stream` while loading `168k` |
 
 ### Evolution on the Same 4 × RTX 3090 Box (8-Agent Coding Replay)
@@ -33,6 +33,11 @@ Measured on **4 × RTX 3090** (`TP2 × PP2`, `EP2`, one card PCIe x8), **Intel/Q
 ---
 
 ## How `v2` Works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/approach-dark.svg">
+  <img alt="Three rows with the same model weights and the same KV cache. Offloading engines keep part of the weights, and in some engines the KV cache, in CPU RAM; this engine keeps all weights on the GPUs and the KV cache in host RAM; stock engines without host KV need GPUs big enough for both." src="docs/img/approach-light.svg">
+</picture>
 
 1. **Zero patched vLLM files** — ships as a standard `vllm.general_plugins` package (`v2/flash_next/`) on top of upstream vLLM (`v0.35+`), reusing upstream `Qwen4Moe`, `HiSparseConnector`, `overlap_ba_proj`, `PPMissingLayer`, and MTP-2.
 2. **Green-context background prefill lane** — `PrefillLaneConnector` (`WAITING_FOR_REMOTE_KVS`) + `flash_green_ctx.so` splits GPU SMs (`42` decode / remainder prefill on RTX 3090) so long `60k–180k` prefills run in the background without stalling active decoders.
