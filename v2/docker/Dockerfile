@@ -5,7 +5,7 @@ ARG VLLM_BASE_IMAGE=vllm/vllm-openai:nightly-c0e35334b8c4c904f45bd41eea3035a6634
 FROM ${VLLM_BASE_IMAGE}
 
 WORKDIR /opt/flash-next-v2
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md run.sh ./
 COPY flash_next ./flash_next
 COPY profiles ./profiles
 COPY ops ./ops

@@ -49,23 +49,26 @@ Measured on **4 × RTX 3090** (`TP2 × PP2`, `EP2`, one card PCIe x8), **Intel/Q
 
 ## Quick Start
 
+**Prerequisites:** 4 × RTX 3090 (96 GB VRAM), NVIDIA driver `>= 550` (CUDA `12.4+` for green contexts), `>= 128 GB` host RAM (40 GiB pinned HiSparse KV + Engram CPU offload), and `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound` downloaded locally.
+
 ```bash
-# Build the v2 image (compiles multi-arch flash_green_ctx.so + runs offline test suite)
+# 1. Build the v2 image (compiles flash_green_ctx.so + runs offline test suite)
 cd v2
 docker build -f docker/Dockerfile -t flash-next-v2 .
+# (If the pinned vLLM nightly tag rotates, pass --build-arg VLLM_BASE_IMAGE=<vllm-image>.)
 
-# Render launch args for 4x RTX 3090 (TP2xPP2, MTP-2, 8x200k)
-python3 -m flash_next.profile --profile profiles/tp2pp2-3090.json
+# 2. Launch the 4x RTX 3090 profile (TP2xPP2, MTP-2, 8x200k) on :8000
+docker run --rm --gpus all --ipc=host --ulimit memlock=-1 \
+  -v /path/to/Qwen3.8-Flash-Next-W4A16-AutoRound:/model:ro \
+  -p 8000:8000 \
+  flash-next-v2 \
+  /opt/flash-next-v2/run.sh --set host=0.0.0.0 --set port=8000
 
-# Override any field on the fly (e.g. disable MTP or change SM split)
-python3 -m flash_next.profile \
-  --profile profiles/tp2pp2-3090.json \
-  --set mtp_enabled=false \
-  --set prefill_lane_decode_overlap_sms=48
-
-# Run offline CPU unit & upstream contract tests
-python3 -m unittest discover -s tests -v
+# Preview the exact env + vllm serve command without launching (or tune any field)
+./run.sh --dry-run --set mtp_enabled=false --set prefill_lane_decode_overlap_sms=48
 ```
+
+*Text works out of the box; for images, pair with [`gateway/`](gateway/) (default `vision_mode=external_embeds`) or override `--set vision_mode=native` (or `off`). On boxes with a slower PCIe slot, reorder GPUs with `--set gpu_order=0,2,1,3`.*
 
 ---
 
